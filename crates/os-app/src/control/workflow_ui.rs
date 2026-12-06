@@ -884,7 +884,8 @@ mod tests {
         let (_, saved, _) = crate::project_io::read(&path).unwrap();
         assert_eq!(crate::data_folder::resolve(&saved, Some(&path)), Some(d.clone()));
         assert_eq!(saved.channels[0].sample_path.as_deref(), Some("Samples/test.wav"));
-        assert!(!saved.data_folder.unwrap().folder.contains(".lemon-control-"));
+        // The stored folder is the published project's, never the staging folder it was written in.
+        assert_eq!(crate::data_folder::from_text(&saved.data_folder.unwrap().folder), Some(d.clone()));
         assert_ne!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_dir_all(d).unwrap();
     }
