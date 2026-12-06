@@ -23,7 +23,6 @@ impl crate::app::App {
         Ok(())
     }
 
-
     /// Answers `server`'s clients from now on.
     pub fn listen(&mut self, server: Server) {
         self.state.session.rpc_server = Some(server);

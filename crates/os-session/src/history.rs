@@ -375,7 +375,12 @@ pub fn reject_plugin_edit(s: &mut crate::session::Session, step_id: u64, param: 
         (None, _) => true,
         _ => false,
     };
-    if remove { h.steps.remove(index); if index < h.done { h.done -= 1; } }
+    if remove {
+        h.steps.remove(index);
+        if index < h.done {
+            h.done -= 1;
+        }
+    }
     h.changes += 1;
     h.run = None;
     h.fresh = false;
@@ -383,12 +388,52 @@ pub fn reject_plugin_edit(s: &mut crate::session::Session, step_id: u64, param: 
 
 type PluginHistoryTarget = (os_host::SharedPlugin, crate::control::plugin_access::Target, u64);
 
-fn prepare_plugin_step(s: &mut crate::session::Session, redo: bool) -> Result<Option<PluginHistoryTarget>, crate::control::rpc::Fail> {
+fn prepare_plugin_step(
+    s: &mut crate::session::Session,
+    redo: bool,
+) -> Result<Option<PluginHistoryTarget>, crate::control::rpc::Fail> {
+    if s.control.plugin_access.replay_pending() {
+        return Err(crate::control::plugin_access::fail("PLUGIN_OPERATION_PENDING"));
+    }
     let index = if redo { Some(s.history.done) } else { s.history.done.checked_sub(1) };
     let guard = index.and_then(|i| s.history.steps.get(i)).and_then(|st| st.plugin_guard.clone().map(|g| (g, st.id)));
     let Some(((owner, uid), id)) = guard else { return Ok(None) };
     let (plugin, target) = crate::control::plugin_access::prepare_history(s, owner, uid)?;
     Ok(Some((plugin, target, id)))
+}
+
+/// A native state replay did not change the plugin (or successfully rolled back). Restore its original side and
+/// cursor, so retrying Undo/Redo remains possible. Project replacement may already have discarded the step.
+pub fn cancel_plugin_state_replay(
+    s: &mut crate::session::Session,
+    step_id: u64,
+    fill: u64,
+    original: &crate::control::command::PluginSide,
+) {
+    use crate::control::{Command, command::Taken};
+    let h = &mut s.history;
+    let Some(index) = h.steps.iter().position(|st| st.id == step_id) else { return };
+    let Snap::Commands(commands) = &mut h.steps[index].snap else { return };
+    let Some(side) = commands.iter_mut().find_map(|c| match c {
+        Command::Put(t) => match &mut **t {
+            Taken::Plugin(_, side) if side.fill == fill => Some(side),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return;
+    };
+    **side = original.clone();
+    if h.done == index {
+        h.done += 1;
+        h.undid = false;
+    } else if h.done == index + 1 {
+        h.done -= 1;
+        h.undid = true;
+    }
+    h.changes += 1;
+    h.run = None;
+    h.fresh = false;
 }
 
 /// The RPC adapter can return a fixed error instead of pretending a guarded undo happened.
@@ -546,7 +591,11 @@ fn swap_step(s: &mut crate::session::Session, i: usize, guard: Option<PluginHist
 pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
     let guard = match prepare_plugin_step(s, false) {
         Ok(g) => g,
-        Err(e) => { s.touched.views.push(crate::session::View::Message(e.1)); crate::panic_log::record(crate::panic_log::Event::PluginControlFailed); return None; }
+        Err(e) => {
+            s.touched.views.push(crate::session::View::Message(e.1));
+            crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+            return None;
+        }
     };
     let h = &mut s.history;
     if h.done == 0 {
@@ -564,7 +613,11 @@ pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
 pub fn redo_in(s: &mut crate::session::Session) -> Option<String> {
     let guard = match prepare_plugin_step(s, true) {
         Ok(g) => g,
-        Err(e) => { s.touched.views.push(crate::session::View::Message(e.1)); crate::panic_log::record(crate::panic_log::Event::PluginControlFailed); return None; }
+        Err(e) => {
+            s.touched.views.push(crate::session::View::Message(e.1));
+            crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+            return None;
+        }
     };
     let h = &mut s.history;
     if h.done == h.steps.len() {

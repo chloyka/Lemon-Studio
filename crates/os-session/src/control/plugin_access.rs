@@ -101,12 +101,11 @@ impl Access {
         // Tokens must also distinguish a newly launched host from a stale client's previous connection.
         let token = loop {
             let token = u64::from_str_radix(&new_operation_id(), 16).unwrap() & ((1u64 << 53) - 1);
-            if token != 0 && self.instances.values().all(|i| i.token != token) { break token; }
+            if token != 0 && self.instances.values().all(|i| i.token != token) {
+                break token;
+            }
         };
-        self.instances.insert(
-            owner,
-            Instance { plugin: Arc::downgrade(plugin), token, index: ParamIndex::default() },
-        );
+        self.instances.insert(owner, Instance { plugin: Arc::downgrade(plugin), token, index: ParamIndex::default() });
         token
     }
 
@@ -159,6 +158,14 @@ impl Access {
         self.operations.iter().find(|o| o.id == guard.operation).is_none_or(|o| o.error.is_some())
     }
 
+    /// A queued native history replay owns the history cursor until its host tick finishes.
+    pub fn replay_pending(&self) -> bool {
+        self.state_guards
+            .values()
+            .chain(self.param_guards.values())
+            .any(|g| g.replay && self.operations.iter().any(|o| o.id == g.operation && o.remaining != 0))
+    }
+
     pub fn finish_one(&mut self, guard: &Guard, result: Result<(), &'static str>) {
         if let Some(o) = self.operations.iter_mut().find(|o| o.id == guard.operation) {
             o.remaining = o.remaining.saturating_sub(1);
@@ -182,6 +189,10 @@ impl Access {
         Ok(json!({"operation":o.id,"owner":o.owner,"plugin_uid":o.uid,"instance":o.instance,
             "status":if o.remaining != 0 {"queued"} else if o.error.is_some() {"failed"} else {"applied"},
             "error_code":o.error,"applied_count":o.applied,"verification":"host_acceptance_only"}))
+    }
+
+    pub fn latest_operation(&self) -> Option<&str> {
+        self.operations.back().map(|o| o.id.as_str())
     }
 }
 
@@ -241,7 +252,9 @@ pub struct ParamRequest {
 
 impl ParamRequest {
     fn validate(&self) -> Result<(), Fail> {
-        if self.limit.is_some_and(|l| l == 0 || l > MAX_LIMIT) || self.query.as_ref().is_some_and(|q| q.chars().count() > 200) {
+        if self.limit.is_some_and(|l| l == 0 || l > MAX_LIMIT)
+            || self.query.as_ref().is_some_and(|q| q.chars().count() > 200)
+        {
             return Err(fail("PARAM_REQUEST_INVALID"));
         }
         if let Some(ids) = &self.ids {
@@ -252,6 +265,7 @@ impl ParamRequest {
                 || self.limit.is_some()
                 || self.query.is_some()
                 || self.named_only.is_some()
+                || self.refresh == Some(true)
             {
                 return Err(fail("PARAM_REQUEST_INVALID"));
             }
@@ -271,7 +285,8 @@ impl Observed {
     fn json(&self) -> Value {
         let i = &self.info;
         json!({"id":i.id,"name":i.name,"group":i.group,"unit":i.unit,"value":self.value,"text":self.text,
-            "min":i.min,"max":i.max,"default":i.default,"steps":i.steps,"list":i.enumerated,"automatable":i.automatable,"read_only":i.read_only})
+            "min":i.min,"max":i.max,"default":i.default,"steps":i.steps,"list":i.enumerated,
+            "automatable":i.automatable,"read_only":i.read_only})
     }
 }
 
@@ -298,14 +313,19 @@ fn read_params(
     let mut out = Vec::new();
     let discovered =
         req.ids.as_ref().and_then(|ids| ids.iter().map(|id| cache.by_id.get(id).copied()).collect::<Option<Vec<_>>>());
-    if req.ids.is_some() && discovered.is_none() { return Err(fail("PARAM_INDEX_NOT_CACHED")); }
+    if req.ids.is_some() && discovered.is_none() {
+        return Err(fail("PARAM_INDEX_NOT_CACHED"));
+    }
     let direct = discovered.is_some();
     let positions = discovered.unwrap_or_else(|| (start..end).collect());
     for batch in positions.chunks(SCAN_BATCH) {
         let p = plugin.try_lock().map_err(|_| fail("PLUGIN_BUSY"))?;
         for &index in batch {
             let Some(info) = p.param_info(index) else {
-                if direct { *cache = ParamIndex::default(); return Err(fail("PARAM_INDEX_NOT_CACHED")); }
+                if direct {
+                    *cache = ParamIndex::default();
+                    return Err(fail("PARAM_INDEX_NOT_CACHED"));
+                }
                 continue;
             };
             if direct && cache.by_id.get(&info.id) != Some(&index) {
@@ -356,7 +376,8 @@ pub fn params(ses: &mut Session, value: &Value) -> Result<Value, Fail> {
         }
     }
     Ok(json!({"owner":target.owner,"plugin":target.name,"plugin_uid":target.uid,"instance":target.instance,
-        "params":observed.iter().map(Observed::json).collect::<Vec<_>>(),"total":total,"offset":req.offset.unwrap_or(0).min(total),
+        "params":observed.iter().map(Observed::json).collect::<Vec<_>>(),"total":total,
+        "offset":req.offset.unwrap_or(0).min(total),
         "next_offset":next,"value_source":"controller","metadata_cached":false}))
 }
 
@@ -366,7 +387,8 @@ pub fn capabilities(ses: &mut Session, value: &Value) -> Result<Value, Fail> {
     let count = plugin.try_lock().map_err(|_| fail("PLUGIN_BUSY"))?.param_count();
     Ok(json!({"owner":t.owner,"plugin":t.name,"plugin_uid":t.uid,"instance":t.instance,"parameter_count":count,
         "params_max_limit":MAX_LIMIT,"state_format":"lemonstate","state_max_bytes":super::state_file::MAX_BYTES,
-        "stopped_only":true,"lua_bridge":false,"value_source":"controller","state_write_enabled":ses.control.write_root.is_some()}))
+        "stopped_only":true,"lua_bridge":false,"value_source":"controller",
+        "state_write_enabled":ses.control.write_root.is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -414,7 +436,8 @@ pub fn set_params(ses: &mut Session, by: &super::By, value: &Value) -> Result<Va
         ses.control.plugin_access.param_guards.insert(index, guard.clone());
     }
     Ok(json!({"status":"queued","operation":guard.operation,"owner":t.owner,"plugin_uid":t.uid,"instance":t.instance,
-        "requested":changes.iter().map(|c|json!({"id":c.id,"value":c.value})).collect::<Vec<_>>(),"verification":"pending_controller_readback"}))
+        "requested":changes.iter().map(|c|json!({"id":c.id,"value":c.value})).collect::<Vec<_>>(),
+        "verification":"pending_controller_readback"}))
 }
 
 pub fn save_state(ses: &mut Session, value: &Value) -> Result<Value, Fail> {
@@ -452,9 +475,8 @@ pub fn load_state(ses: &mut Session, by: &super::By, value: &Value) -> Result<Va
     let history_step = crate::history::guard_newest_plugin_step(ses, t.owner, &t.uid);
     let guard = ses.control.plugin_access.begin(&t, &plugin, 1, history_step, false);
     ses.control.plugin_access.state_guards.insert(fill, guard.clone());
-    Ok(
-        json!({"status":"queued","operation":guard.operation,"owner":t.owner,"plugin_uid":t.uid,"instance":t.instance,"bytes":bytes}),
-    )
+    Ok(json!({"status":"queued","operation":guard.operation,"owner":t.owner,
+            "plugin_uid":t.uid,"instance":t.instance,"bytes":bytes}))
 }
 
 /// Capture rollback state before changing a plugin. A rejecting plugin may already have changed internally.

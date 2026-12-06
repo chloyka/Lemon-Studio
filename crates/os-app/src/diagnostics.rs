@@ -34,7 +34,8 @@ impl App {
             "instrument_count": s.session.plugins.available.len(), "effect_count": s.session.plugins.effects.len(),
             "hosted_count": s.session.plugins.hosted.len(), "channel_count": p.channels.len(),
             "pattern_count": p.patterns.len(), "mixer_count": p.mixer.len()
-        }).to_string()
+        })
+        .to_string()
     }
 
     /// HELP ▸ Diagnostics: the report written and opened.
@@ -45,7 +46,8 @@ impl App {
             use std::io::Write;
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true);
-            #[cfg(unix)] {
+            #[cfg(unix)]
+            {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
@@ -53,7 +55,8 @@ impl App {
                 return Err(std::io::Error::other("DIAGNOSTIC_TARGET_INVALID"));
             }
             let mut file = options.open(&path)?;
-            #[cfg(unix)] {
+            #[cfg(unix)]
+            {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
@@ -94,7 +97,23 @@ mod tests {
         assert_eq!(report["channel_count"], 5);
         assert!(!text.contains("User folder") && !text.contains("Project:"));
         assert!(!text.contains("CANARY_PRIVATE"));
-        assert!(report.as_object().unwrap().keys().all(|k| ["component", "version", "stage", "logical_processors", "sample_rate", "buffer_frames", "instrument_count", "effect_count", "hosted_count", "channel_count", "pattern_count", "mixer_count"].contains(&k.as_str())));
+        assert!(report.as_object().unwrap().keys().all(|k| {
+            [
+                "component",
+                "version",
+                "stage",
+                "logical_processors",
+                "sample_rate",
+                "buffer_frames",
+                "instrument_count",
+                "effect_count",
+                "hosted_count",
+                "channel_count",
+                "pattern_count",
+                "mixer_count",
+            ]
+            .contains(&k.as_str())
+        }));
         let _ = std::fs::remove_file(path);
     }
 }

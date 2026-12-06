@@ -200,25 +200,39 @@ pub fn host_commands(ses: &mut crate::session::Session) {
         let set = if let Some(guard) = guards.remove(&index) {
             let result = (|| {
                 super::plugin_access::stopped(ses).map_err(|_| "PLUGIN_BUSY_PLAYBACK")?;
-                if ses.control.plugin_access.failed(&guard) { return Err("PLUGIN_BATCH_ABORTED"); }
+                if ses.control.plugin_access.failed(&guard) {
+                    return Err("PLUGIN_BATCH_ABORTED");
+                }
                 let h = key.and_then(|k| ses.plugins.hosted.get(&k)).ok_or("PLUGIN_INSTANCE_MISMATCH")?;
-                if !guard.matches(&h.plugin) { return Err("PLUGIN_INSTANCE_MISMATCH"); }
+                if !guard.matches(&h.plugin) {
+                    return Err("PLUGIN_INSTANCE_MISMATCH");
+                }
                 let mut p = h.plugin.try_lock().map_err(|_| "PLUGIN_BUSY")?;
-                if !p.set_param(param, v) { return Err("PARAM_REJECTED"); }
+                if !p.set_param(param, v) {
+                    return Err("PARAM_REJECTED");
+                }
                 Ok(())
             })();
             ses.control.plugin_access.finish_one(&guard, result);
             if let Err(code) = result {
                 ses.control.forget_param(owner, param);
                 if !guard.replay {
-                    if let Some(step) = guard.history_step { crate::history::reject_plugin_edit(ses, step, Some(param)); }
+                    if let Some(step) = guard.history_step {
+                        crate::history::reject_plugin_edit(ses, step, Some(param));
+                    }
                 }
                 ses.touched.views.push(crate::session::View::Message(code.into()));
             }
-            crate::panic_log::record(if result.is_ok() { crate::panic_log::Event::ControlDone } else { crate::panic_log::Event::PluginControlFailed });
+            crate::panic_log::record(if result.is_ok() {
+                crate::panic_log::Event::ControlDone
+            } else {
+                crate::panic_log::Event::PluginControlFailed
+            });
             result.is_ok()
         } else {
-            key.and_then(|key| ses.plugins.hosted.get(&key)).and_then(|h| h.plugin.lock().ok()).is_some_and(|mut p| p.set_param(param, v))
+            key.and_then(|key| ses.plugins.hosted.get(&key))
+                .and_then(|h| h.plugin.lock().ok())
+                .is_some_and(|mut p| p.set_param(param, v))
         };
         let Some(key) = key else { continue };
         if set {
@@ -248,7 +262,11 @@ pub fn host_commands(ses: &mut crate::session::Session) {
             match result {
                 Ok(v) => Some(v),
                 Err(code) => {
-                    if guard.replay || code == "STATE_RESTORE_FAILED" {
+                    if guard.replay && code != "STATE_RESTORE_FAILED" {
+                        if let Some(step) = guard.history_step {
+                            crate::history::cancel_plugin_state_replay(ses, step, fill, &states[i].1);
+                        }
+                    } else if code == "STATE_RESTORE_FAILED" {
                         if let Some(before) = rollback { crate::history::fill_plugin_side(ses, fill, &before, None); }
                     } else if let Some(step) = guard.history_step {
                         crate::history::reject_plugin_edit(ses, step, None);
@@ -284,6 +302,7 @@ pub fn host_commands(ses: &mut crate::session::Session) {
             // next process block; subsequent bounded reads report what it actually returns.
             ses.plugins.mark_edited(key);
             ses.control.plugin_access.invalidate_params(owner);
+            ses.control.forget_owner_params(owner);
             ses.control.plugin_access.finish_one(guard, Ok(()));
             crate::panic_log::record(crate::panic_log::Event::ControlDone);
         } else {

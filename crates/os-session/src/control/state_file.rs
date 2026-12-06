@@ -72,12 +72,20 @@ pub fn check_extension(path: &Path) -> Result<(), &'static str> {
 
 pub fn read(path: &Path, uid: &str) -> Result<Vec<u8>, &'static str> {
     check_extension(path)?;
+    if !path.is_absolute() {
+        return Err("STATE_READ_FAILED");
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "STATE_READ_FAILED")?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("STATE_READ_FAILED");
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // Do not block if another process replaces a regular file with a FIFO before open.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = opts.open(path).map_err(|_| "STATE_READ_FAILED")?;
     let meta = file.metadata().map_err(|_| "STATE_READ_FAILED")?;
@@ -126,6 +134,28 @@ pub fn write(path: &Path, uid: &str, state: &[u8], overwrite: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_refuse_relative_paths_and_nonregular_files() {
+        assert_eq!(read(Path::new("relative.lemonstate"), "test"), Err("STATE_READ_FAILED"));
+        let dir = std::env::temp_dir().join(format!("lemon-state-nonregular-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let directory = dir.join("directory.lemonstate");
+        std::fs::create_dir(&directory).unwrap();
+        assert_eq!(read(&directory, "test"), Err("STATE_READ_FAILED"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.join("pipe.lemonstate");
+            let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: cpath is a valid NUL-terminated pathname in this test's synthetic directory.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            assert_eq!(read(&fifo, "test"), Err("STATE_READ_FAILED"));
+            let link = dir.join("link.lemonstate");
+            std::os::unix::fs::symlink(&fifo, &link).unwrap();
+            assert_eq!(read(&link, "test"), Err("STATE_READ_FAILED"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn envelope_roundtrip_identity_corruption_and_bounds() {
         assert_eq!(checksum(b"123456789".iter().copied()), 0xcbf43926);

@@ -18,6 +18,7 @@ The design is in the specs repository's `roadmap/control-plane.md`.
 | `--serve <socket> [project.flp]` | No window: the app opens the project (or a new one) and answers clients until the process ends. |
 | `--serve-midi` | With `--serve`: the enabled MIDI inputs (Settings > MIDI) are opened, and their notes play the channel `midi_target` names. |
 | `--control-level read\|propose\|edit` | What clients may do; `edit` by default. |
+| `--control-write-root <directory>` | An existing absolute directory that authorizes scoped plugin-state output. Requests cannot grant this authority. |
 | `--control-token <token>` | The token clients give in `hello`. A port gets a new random one each run without it (the hint bar and the terminal show it); a socket path needs none unless one is given. |
 
 A socket path is made readable and writable by your user only. A port listens on 127.0.0.1, so only this computer
@@ -50,7 +51,7 @@ set) and `%APPDATA%\Lemon Studio\` on Windows; `OPENSTUDIO_USER_DIR` overrides i
 
 | Level | Allows |
 |---|---|
-| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `history`, `events`, `proposals` |
+| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `plugin_capabilities`, `plugin_operation_status`, `history`, `events`, `proposals` |
 | `propose` | the above, and `propose`: the app asks the user to Apply or Discard each proposal |
 | `edit` | everything, including `apply`, `begin`, `end`, `accept`, `discard`, `undo`, `redo`, `save` and `midi_target` |
 
@@ -80,8 +81,10 @@ says that they were. Without a window (`--serve`) the client saves directly.
 
 Errors use JSON-RPC's codes (-32700 parse error, -32600 invalid request, -32601 no such method, -32602 invalid
 params) and two of their own: -32000 when a command fails (an id that names nothing, a value out of range; nothing is
-changed) and -32001 when the client's level does not allow the method. A request without an `id` is a notification
-and gets no answer.
+changed) and -32001 when the client's level does not allow the method or a scoped write has no authority. The native
+plugin methods below add -32002 (busy or pending work), -32003 (the plugin is no longer the instance asked for) and
+-32004 (parameter IDs not discovered yet); their messages are fixed codes, never a plugin's own error text. A request
+without an `id` is a notification and gets no answer.
 
 ## Ids
 
@@ -295,3 +298,62 @@ call("apply", commands=[
 - Commands for channel envelopes, loading a preset by name and sample tags.
 - Rendering through the control plane, and pushing events to clients (they poll `events`). A parameter changed in a
   plugin's window is an undo step but not an `edit` event.
+
+## Native plugin control
+
+These methods operate on any hosted plugin that exposes parameters or state through its format. They do not
+address hidden Kontakt/KSP controls, load arbitrary NKI/NKS files, install libraries, or verify the resulting sound.
+A state can contain plugin-specific sample paths; it is not a portable or diagnostic artifact.
+
+| Method | Level | Parameters and result |
+|---|---|---|
+| `plugin_capabilities` | read | `owner`; optional `plugin_uid`, `instance`. Returns current class/instance identity, parameter count, limits and state-write availability. |
+| `params` | read | `owner`; optional identity guards. Use `offset`, `limit` (1–128), `query`, `named_only`, `refresh`, or `ids` (1–128 previously discovered IDs). Returns controller observations, `total`, `next_offset`, `plugin_uid`, `instance`, `value_source: controller`. |
+| `plugin_params_set` | edit | Required `owner`, `plugin_uid`, `instance`, and `changes: [{id, value}]`. Values are finite and normalized to 0–1. Returns an operation to poll. |
+| `plugin_state_save` | edit | `owner`, absolute `.lemonstate` `path`; optional identity guards and `overwrite` (false by default). Saves the current complete state under the startup write root. |
+| `plugin_state_load` | edit | Required `owner`, `plugin_uid`, `instance`, absolute `.lemonstate` `path`. Queues a compatible complete state, returning an operation to poll. |
+| `plugin_operation_status` | read | `operation`. Reports `queued`, `applied` or `failed`, `applied_count` and a fixed `error_code`. |
+
+Discovery, state access and guarded edits require stopped transport, no export/load and an immediately available
+plugin lock. Pause counts as running. This also changes the legacy `params` RPC: it now refuses busy playback,
+returns the descriptor name as `plugin`, and supports bounded pages. Calling `params` without page or ID options
+retains full-list compatibility; new clients should always request bounded pages. Each lock covers at most 16
+metadata entries, and ID reads require prior page discovery. `ids` cannot combine with `refresh: true` or page
+filters. Refresh after the plugin changes its metadata.
+
+Class and per-process instance guards prevent a stale request from editing a replacement. At most 64 completion
+records are retained, with only the latest operation for each owner. Poll before editing that owner again; records
+and instance tokens expire on project replacement or restart. `applied` means host acceptance only, not sample
+readiness or audio verification. Some plugins load samples asynchronously after accepting their state.
+
+State reads accept existing absolute regular files, including outside the write root; that root limits writes,
+not reads. Symlinks, FIFOs and oversized states are refused. `.lemonstate` wraps a class UID, bounded state bytes
+(up to 16 MiB) and a corruption checksum. Saves use private 0600 temporary files on Unix; Windows relies on the
+user directory's ACLs. No-overwrite publication requires hard-link support on the destination filesystem.
+
+Guarded edits become ordinary named history steps, but replaying them requires the same plugin class and stopped,
+idle access. Busy checks can therefore temporarily block Ctrl+Z at one of these steps. A queued replay blocks
+further control-plane edits and undo/redo until the host tick finishes. A rejected state replay restores its
+history side and cursor when the plugin was unchanged or rollback succeeded, so it can be retried. A failed
+rollback reports `STATE_RESTORE_FAILED`; inspect the plugin or reload a saved project before continuing.
+`undo`/`redo` return `operation` and `status: queued` when they queue native plugin work; poll that operation rather
+than treating queue acceptance as completion. Parameter batches, including history replay, are not transactional:
+accepted setters remain applied if a later setter fails. Inspect `applied_count`, `error_code`, fresh parameter
+values and history before deciding how to recover. Unrelated legacy history does not acquire native plugin guards.
+
+While exporting, `apply`, `accept`, `undo`, `redo`, `propose` and `midi_target` are refused to protect the live
+instances used by the renderer. Legacy `set_param` still uses its existing lock-based value capture outside export;
+the bounded native APIs use nonblocking locks and explicit busy errors.
+
+### Local diagnostics
+
+Lifecycle and observed Rust panics use fixed allowlisted events in `Logs/events.jsonl`, bounded to two 256 KiB
+files. The random per-process correlation ID and elapsed milliseconds contain no user or workspace identity.
+Unit tests and `test-util` builds do not write into the user's log directory. Functional projects and presets
+are never automatically attached to diagnostics.
+
+The application replaces earlier panic hooks instead of chaining payload-producing hooks and attempts to disable
+Unix core dumps. The safe report contains no raw exception text, stack memory, paths, device names or plugin data.
+SIGKILL, power loss and operating-system failures can prevent a report; system crash reporters are outside this
+boundary. Older installations' pre-existing raw logs/caches are not deleted or sanitized by this change and must
+not be included in a diagnostic export. There is no automatic upload.

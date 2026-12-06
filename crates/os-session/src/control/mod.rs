@@ -190,6 +190,10 @@ impl Control {
         self.known.remove(&(owner, param));
     }
 
+    pub fn forget_owner_params(&mut self, owner: u32) {
+        self.known.retain(|&(o, _), _| o != owner);
+    }
+
     pub fn event(&mut self, by: &By, kind: &'static str, name: impl Into<String>, ops: Vec<&'static str>) {
         self.seq += 1;
         self.events.push_back(Event { seq: self.seq, by: by.label(), kind, name: name.into(), ops });
@@ -412,6 +416,9 @@ pub fn take_back_in(s: &mut crate::session::Session, undo: Vec<Command>) -> Vec<
 
 /// `apply` on the session.
 pub fn apply_in(s: &mut crate::session::Session, by: &By, name: Option<&str>, commands: Vec<Command>) -> Result<Vec<serde_json::Value>, String> {
+    if s.control.plugin_access.replay_pending() {
+        return Err("PLUGIN_OPERATION_PENDING".into());
+    }
     if commands.is_empty() {
         return Ok(Vec::new());
     }

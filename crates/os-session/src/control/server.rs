@@ -213,7 +213,14 @@ impl Server {
 }
 
 /// `--serve`: the app without a window, `project` opened, answering clients until the process is ended.
-pub fn serve_headless(at: &str, level: Level, token: Option<String>, project: Option<std::path::PathBuf>, midi: bool, write_root: Option<std::path::PathBuf>) -> ! {
+pub fn serve_headless(
+    at: &str,
+    level: Level,
+    token: Option<String>,
+    project: Option<std::path::PathBuf>,
+    midi: bool,
+    write_root: Option<std::path::PathBuf>,
+) -> ! {
     // A session of its own: no window, no `App` (control-plane step 8).
     // The user folder's settings, as the window's app reads them.
     let settings = crate::settings_file::SettingsStore::user();
@@ -283,14 +290,20 @@ mod write_root_flag_tests {
     use super::Flags;
     #[test]
     fn explicit_write_root_is_canonical_and_other_arguments_are_preserved() {
-        let root=std::env::temp_dir();
-        let mut args=vec!["--control".into(),"test.sock".into(),"--control-write-root".into(),root.to_string_lossy().into_owned(),"song.flp".into()];
-        let flags=Flags::take(&mut args).unwrap();
-        assert_eq!(flags.write_root,Some(root.canonicalize().unwrap()));
-        assert_eq!(args,vec!["song.flp"]);
+        let root = std::env::temp_dir();
+        let mut args = vec![
+            "--control".into(),
+            "test.sock".into(),
+            "--control-write-root".into(),
+            root.to_string_lossy().into_owned(),
+            "song.flp".into(),
+        ];
+        let flags = Flags::take(&mut args).unwrap();
+        assert_eq!(flags.write_root, Some(root.canonicalize().unwrap()));
+        assert_eq!(args, vec!["song.flp"]);
         assert!(Flags::take(&mut vec!["--control-write-root".into()]).is_err());
-        assert!(Flags::take(&mut vec!["--control-write-root".into(),"--control".into()]).is_err());
-        assert!(Flags::take(&mut vec!["--control-write-root".into(),"relative".into()]).is_err());
+        assert!(Flags::take(&mut vec!["--control-write-root".into(), "--control".into()]).is_err());
+        assert!(Flags::take(&mut vec!["--control-write-root".into(), "relative".into()]).is_err());
         assert!(Flags::take(&mut vec![]).unwrap().write_root.is_none());
     }
 }

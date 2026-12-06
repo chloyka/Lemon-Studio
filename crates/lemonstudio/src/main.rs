@@ -1801,7 +1801,6 @@ fn name_audio_streams() {
 
 /// The program: what `lemonstudio` runs.
 pub fn run() {
-    panic_log::install();
     #[cfg(target_os = "linux")]
     name_audio_streams();
     #[cfg(windows)]
@@ -1827,7 +1826,8 @@ pub fn run() {
         std::process::exit(window_check::run(&args[1..]));
     }
     app::move_old_settings();
-    // From here on a panic is kept in the user folder's Logs (`panic_log`).
+    // Migrate before diagnostics create the user folder. Helper processes above do not rotate the main log.
+    panic_log::install();
     // The mixing threads every engine renders on, from here on (spec: audio/multicore.md).
     mix_threads::start(&os_app::settings_file::store());
     // A render without a window (FILE > Export audio from the command line, `render`).

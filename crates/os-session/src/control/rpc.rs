@@ -124,7 +124,8 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
     }
     let by = By::Client(c.name.clone());
     if ses.export.is_some() && matches!(m, "apply" | "accept" | "undo" | "redo" | "propose" | "midi_target") {
-        crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+        need(c, if m == "propose" { Level::Propose } else { Level::Edit })?;
+        crate::panic_log::record(crate::panic_log::Event::ControlFailed);
         return Err(super::plugin_access::fail("PLUGIN_BUSY_PLAYBACK"));
     }
     let out = match m {
@@ -220,13 +221,19 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
         "undo" | "redo" => {
             need(c, Level::Edit)?;
             crate::history::check_plugin_step(ses, m == "redo")?;
+            let previous = ses.control.plugin_access.latest_operation().map(str::to_owned);
             let name = if m == "undo" { crate::history::undo_in(ses) } else { crate::history::redo_in(ses) };
             if let Some(n) = &name {
                 let tempo = ses.tempo();
                 ses.control.saw(&ses.project, tempo);
                 ses.control.event(&by, if m == "undo" { "undo" } else { "redo" }, n.clone(), Vec::new());
             }
-            Ok(json!({ "step": name }))
+            let mut result = json!({ "step": name });
+            if let Some(operation) = ses.control.plugin_access.latest_operation().filter(|id| Some(*id) != previous.as_deref()) {
+                result["operation"] = json!(operation);
+                result["status"] = json!("queued");
+            }
+            Ok(result)
         }
         // Where a controller's notes play in a session without a window (a window's selected channel decides there).
         "midi_target" => {
@@ -277,7 +284,7 @@ pub fn fill_params(ses: &mut Session, cmds: &mut [Command]) -> Result<(), String
                 .plugins
                 .hosted
                 .get(&key)
-                .and_then(|h| h.plugin.try_lock().ok()?.param_value(*param))
+                .and_then(|h| h.plugin.lock().ok()?.param_value(*param))
                 .ok_or_else(|| format!("{owner} has no parameter {param}"))?;
             *from = Some(v);
             ses.control.saw_param(*owner, *param, v);

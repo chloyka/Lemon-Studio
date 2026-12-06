@@ -167,9 +167,12 @@ fn raw_index_page_has_bounded_metadata_and_values_work() {
 
 #[test]
 fn query_limit_counts_unicode_characters_like_the_tool_schema() {
-    assert!(ParamRequest {query:Some("я".repeat(200)),..Default::default()}.validate().is_ok());
-    assert!(ParamRequest {query:Some("🎵".repeat(200)),..Default::default()}.validate().is_ok());
-    assert_eq!(ParamRequest {query:Some("я".repeat(201)),..Default::default()}.validate().unwrap_err().1,"PARAM_REQUEST_INVALID");
+    assert!(ParamRequest { query: Some("я".repeat(200)), ..Default::default() }.validate().is_ok());
+    assert!(ParamRequest { query: Some("🎵".repeat(200)), ..Default::default() }.validate().is_ok());
+    assert_eq!(
+        ParamRequest { query: Some("я".repeat(201)), ..Default::default() }.validate().unwrap_err().1,
+        "PARAM_REQUEST_INVALID"
+    );
 }
 
 #[test]
@@ -188,18 +191,19 @@ fn discovered_ids_read_only_requested_metadata_and_preserve_order() {
 
 #[test]
 fn exact_ids_never_fall_back_to_unbounded_discovery() {
-    let (shared,p,calls)=plugin(); let mut cache=ParamIndex::default();
-    let req=ParamRequest {ids:Some(vec![1001]),..Default::default()};
-    assert_eq!(read_params(&shared,&req,&mut cache).unwrap_err().1,"PARAM_INDEX_NOT_CACHED");
-    assert_eq!(calls.info.load(Ordering::Relaxed),0);
-    read_params(&shared,&ParamRequest {offset:Some(0),limit:Some(16),..Default::default()},&mut cache).unwrap();
-    calls.info.store(0,Ordering::Relaxed);
-    p.lock().unwrap().id_shift=1;
-    assert_eq!(read_params(&shared,&req,&mut cache).unwrap_err().1,"PARAM_INDEX_NOT_CACHED");
-    assert_eq!(calls.info.load(Ordering::Relaxed),1);
+    let (shared, p, calls) = plugin();
+    let mut cache = ParamIndex::default();
+    let req = ParamRequest { ids: Some(vec![1001]), ..Default::default() };
+    assert_eq!(read_params(&shared, &req, &mut cache).unwrap_err().1, "PARAM_INDEX_NOT_CACHED");
+    assert_eq!(calls.info.load(Ordering::Relaxed), 0);
+    read_params(&shared, &ParamRequest { offset: Some(0), limit: Some(16), ..Default::default() }, &mut cache).unwrap();
+    calls.info.store(0, Ordering::Relaxed);
+    p.lock().unwrap().id_shift = 1;
+    assert_eq!(read_params(&shared, &req, &mut cache).unwrap_err().1, "PARAM_INDEX_NOT_CACHED");
+    assert_eq!(calls.info.load(Ordering::Relaxed), 1);
     assert!(cache.by_id.is_empty());
-    assert_eq!(read_params(&shared,&req,&mut cache).unwrap_err().1,"PARAM_INDEX_NOT_CACHED");
-    assert_eq!(calls.info.load(Ordering::Relaxed),1);
+    assert_eq!(read_params(&shared, &req, &mut cache).unwrap_err().1, "PARAM_INDEX_NOT_CACHED");
+    assert_eq!(calls.info.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -218,8 +222,11 @@ fn invalid_hidden_and_duplicate_ids_fail_without_partial_results() {
         );
     }
     assert_eq!(calls.info.load(Ordering::Relaxed), 0);
-    read_params(&p, &ParamRequest {offset:Some(0),limit:Some(16),..Default::default()}, &mut cache).unwrap();
-    assert_eq!(read_params(&p, &ParamRequest {ids:Some(vec![1007]),..Default::default()}, &mut cache).unwrap_err().1,"PARAM_NOT_AVAILABLE");
+    read_params(&p, &ParamRequest { offset: Some(0), limit: Some(16), ..Default::default() }, &mut cache).unwrap();
+    assert_eq!(
+        read_params(&p, &ParamRequest { ids: Some(vec![1007]), ..Default::default() }, &mut cache).unwrap_err().1,
+        "PARAM_NOT_AVAILABLE"
+    );
 }
 
 #[test]
@@ -240,7 +247,10 @@ fn setter_validates_whole_request_and_identity_before_queueing() {
     let (mut ses, owner, _, calls) = session();
     let cap = discover(&mut ses, owner);
     let by = super::super::By::User;
-    let request = |changes: Value| json!({"owner":owner,"plugin_uid":cap["plugin_uid"],"instance":cap["instance"],"changes":changes});
+    let request = |changes: Value| {
+        json!({"owner":owner,"plugin_uid":cap["plugin_uid"],
+        "instance":cap["instance"],"changes":changes})
+    };
     assert_eq!(
         set_params(&mut ses, &by, &request(json!([{"id":1001,"value":0.5},{"id":1009,"value":0.5}]))).unwrap_err().1,
         "PARAM_READ_ONLY"
@@ -260,7 +270,8 @@ fn setter_validates_whole_request_and_identity_before_queueing() {
 fn queued_parameter_changes_reject_replaced_instances_and_report_partial_failure() {
     let (mut ses, owner, _, _) = session();
     let cap = discover(&mut ses, owner);
-    let req = json!({"owner":owner,"plugin_uid":cap["plugin_uid"],"instance":cap["instance"],"changes":[{"id":1001,"value":0.5}]});
+    let req = json!({"owner":owner,"plugin_uid":cap["plugin_uid"],
+        "instance":cap["instance"],"changes":[{"id":1001,"value":0.5}]});
     let out = set_params(&mut ses, &super::super::By::User, &req).unwrap();
     let (replacement, _, calls) = plugin();
     ses.plugins.hosted.get_mut(&0).unwrap().plugin = replacement;
@@ -327,19 +338,96 @@ fn complete_state_load_reports_completion_and_preserves_undo_redo() {
     assert!(crate::history::redo_in(&mut ses).is_some());
     super::super::host::host_commands(&mut ses);
     assert_eq!(p.lock().unwrap().state, b"after");
-    let done=ses.history.done;
-    let (other,other_p,other_calls)=plugin();
-    other_p.lock().unwrap().desc.id="OTHER_CLASS".into();
-    ses.plugins.hosted.get_mut(&0).unwrap().plugin=other;
+    let done = ses.history.done;
+    let (other, other_p, other_calls) = plugin();
+    other_p.lock().unwrap().desc.id = "OTHER_CLASS".into();
+    ses.plugins.hosted.get_mut(&0).unwrap().plugin = other;
     assert!(crate::history::undo_in(&mut ses).is_none());
-    assert_eq!(ses.history.done,done);
+    assert_eq!(ses.history.done, done);
     super::super::host::host_commands(&mut ses);
-    assert_eq!(other_calls.load.load(Ordering::Relaxed),0);
-    let (same,same_p,_)=plugin(); same_p.lock().unwrap().state=b"after".to_vec();
-    ses.plugins.hosted.get_mut(&0).unwrap().plugin=same;
-    assert!(crate::history::undo_in(&mut ses).is_some()); super::super::host::host_commands(&mut ses);
-    assert_eq!(same_p.lock().unwrap().state,b"before");
+    assert_eq!(other_calls.load.load(Ordering::Relaxed), 0);
+    let (same, same_p, _) = plugin();
+    same_p.lock().unwrap().state = b"after".to_vec();
+    ses.plugins.hosted.get_mut(&0).unwrap().plugin = same;
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(same_p.lock().unwrap().state, b"before");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_state_replay_restores_history_and_allows_retry() {
+    use super::super::rpc::{Asks, Client, rpc_in};
+    let (mut ses, owner, p, _) = session();
+    let cap = discover(&mut ses, owner);
+    let dir = std::env::temp_dir().join(format!("lemon-state-replay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preset.lemonstate");
+    super::super::state_file::write(&path, cap["plugin_uid"].as_str().unwrap(), b"after", false).unwrap();
+    load_state(
+        &mut ses,
+        &super::super::By::User,
+        &json!({"owner":owner,"path":path,"plugin_uid":cap["plugin_uid"],"instance":cap["instance"]}),
+    )
+    .unwrap();
+    super::super::host::host_commands(&mut ses);
+    let done = ses.history.done;
+
+    let mut client = Client { name: "Test".into(), level: super::super::Level::Edit, saves: false, token: None };
+    let queued = rpc_in(&mut ses, &mut client, "undo", &json!({}), 0, &mut Asks::default()).unwrap();
+    let operation = queued["operation"].as_str().unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(ses.control.plugin_access.replay_pending());
+    assert!(crate::history::undo_in(&mut ses).is_none());
+    assert_eq!(
+        super::super::apply_in(&mut ses, &super::super::By::User, None, Vec::new()).unwrap_err(),
+        "PLUGIN_OPERATION_PENDING"
+    );
+    let lock = p.lock().unwrap();
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(ses.history.done, done);
+    assert!(!ses.control.plugin_access.replay_pending());
+    let failed = ses.control.plugin_access.status(operation).unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error_code"], "PLUGIN_BUSY");
+    assert_eq!(lock.state, b"after");
+    drop(lock);
+
+    p.lock().unwrap().reject_restore = true;
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(ses.history.done, done);
+    assert_eq!(p.lock().unwrap().state, b"after");
+    assert!(!ses.control.plugin_access.replay_pending());
+    p.lock().unwrap().reject_restore = false;
+
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().state, b"before");
+    assert!(crate::history::redo_in(&mut ses).is_some());
+    ses.export = Some((String::new(), 0.0));
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(ses.history.done, done - 1);
+    assert_eq!(p.lock().unwrap().state, b"before");
+    assert!(!ses.control.plugin_access.replay_pending());
+    ses.export = None;
+    assert!(crate::history::redo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().state, b"after");
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().state, b"before");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exact_parameter_ids_cannot_invalidate_their_discovery_index() {
+    let (p, _, calls) = plugin();
+    let mut cache = ParamIndex::default();
+    let result =
+        read_params(&p, &ParamRequest { ids: Some(vec![1001]), refresh: Some(true), ..Default::default() }, &mut cache);
+    assert_eq!(result.unwrap_err().1, "PARAM_REQUEST_INVALID");
+    assert_eq!(calls.info.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -407,7 +495,13 @@ fn queued_state_is_never_loaded_into_a_replacement_and_rejection_is_observable()
 fn guarded_history_rejects_other_classes_but_accepts_a_recreated_same_class() {
     let (mut ses, owner, _, _) = session();
     let cap = discover(&mut ses, owner);
-    set_params(&mut ses, &super::super::By::User, &json!({"owner":owner,"plugin_uid":cap["plugin_uid"],"instance":cap["instance"],"changes":[{"id":1001,"value":0.5}]})).unwrap();
+    set_params(
+        &mut ses,
+        &super::super::By::User,
+        &json!({"owner":owner,"plugin_uid":cap["plugin_uid"],
+        "instance":cap["instance"],"changes":[{"id":1001,"value":0.5}]}),
+    )
+    .unwrap();
     super::super::host::host_commands(&mut ses);
     let done = ses.history.done;
     let (other, other_p, other_calls) = plugin();

@@ -541,7 +541,12 @@ impl Scanned {
     }
 
     pub fn failed(status: Status, _error: impl Into<String>) -> Scanned {
-        let code = match status { Status::Crashed => "PLUGIN_CRASH", Status::Timeout => "PLUGIN_SCAN_TIMEOUT", Status::Unsupported => "PLUGIN_FORMAT_UNSUPPORTED", _ => "PLUGIN_SCAN_FAILED" };
+        let code = match status {
+            Status::Crashed => "PLUGIN_CRASH",
+            Status::Timeout => "PLUGIN_SCAN_TIMEOUT",
+            Status::Unsupported => "PLUGIN_FORMAT_UNSUPPORTED",
+            _ => "PLUGIN_SCAN_FAILED",
+        };
         Scanned { status, error: code.into(), plugins: Vec::new() }
     }
 }
