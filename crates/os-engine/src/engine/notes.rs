@@ -531,6 +531,10 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     }
     if v.pool.len() >= POOL_CAP {
         let gone = v.pool.remove(0);
+        // The host must release a plugin voice before forgetting it, just as at the configured voice limit.
+        if r.plugin && gone.state == State::Held {
+            out.push((e.ch, e.off, Note::Off(gone.sent)));
+        }
         v.voice_gone(gone);
     }
     // A voice belongs to "cut by"; on a channel whose voices are not one-shot, "cut itself" leaves a note with a
@@ -567,6 +571,35 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bookkeeping_cap_releases_plugin_voices_before_forgetting_them() {
+        let rules = [Rules::default()];
+        let mut voices = vec![Voices::default()];
+        for _ in 0..POOL_CAP {
+            let events = tick(&rules, &mut voices, &[Event::on(0, 0, 60, 0.8)], 100);
+            assert_eq!(events.len(), 1);
+        }
+        let events = tick(&rules, &mut voices, &[Event::on(0, 17, 60, 0.8)], 100);
+        assert_eq!(events, [(0, 17, Note::Off(60)), (0, 17, on(60))]);
+        for _ in 0..POOL_CAP {
+            assert_eq!(tick(&rules, &mut voices, &[Event::off(0, 0, 60)], 100), [(0, 0, Note::Off(60))]);
+        }
+        assert!(tick(&rules, &mut voices, &[Event::off(0, 0, 60)], 100).is_empty());
+    }
+
+    #[test]
+    fn evicting_a_choked_plugin_voice_does_not_release_it_twice() {
+        let rules = [Rules { close: 10000, ..Rules::default() }];
+        let mut voices = vec![Voices::default()];
+        for _ in 0..POOL_CAP {
+            tick(&rules, &mut voices, &[Event::on(0, 0, 60, 0.8)], 1);
+        }
+        let mut closed = Vec::new();
+        voices[0].close(0, &rules[0], 0, 0, &mut closed);
+        assert_eq!(closed, [(0, 0, Note::Choke(60, None))]);
+        assert_eq!(tick(&rules, &mut voices, &[Event::on(0, 0, 60, 0.8)], 1), [(0, 0, on(60))]);
+    }
 
     /// One tick of `n` frames.
     fn tick(rules: &[Rules], voices: &mut [Voices], ev: &[Event], n: u32) -> Vec<(usize, u32, Note)> {

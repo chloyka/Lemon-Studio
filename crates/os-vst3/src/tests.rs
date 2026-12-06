@@ -733,6 +733,7 @@ mod separate {
         Instrument::process(&mut p, 48000, &mut l, &mut r);
         // As when a block delivered note on 60 (the mock takes no notes).
         p.ledger.start(60, -1);
+        p.note_ids.event(Note { time: 0, kind: NoteKind::On, key: 60, velocity: 0.8, ch: 0 });
         Instrument::note_off(&mut p, 0, 62);
         Instrument::note_on(&mut p, 0, 64, 0.8);
         Instrument::reset(&mut p);
@@ -741,6 +742,97 @@ mod separate {
         queued.sort();
         assert_eq!(queued, [(true, 60), (true, 62)], "only the note offs are kept, each once");
         assert!(p.queue.iter().all(|n| n.time == 0));
+    }
+
+    #[test]
+    fn note_ids_reach_the_processor_across_blocks_and_retriggers() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(3, 60, 0.8, 2);
+        Instrument::note_off(&mut p, 64, 60);
+        p.start(64, 60, 0.8, 7);
+        Instrument::note_off(&mut p, 80, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(*probe.notes.lock().unwrap(), [(0, 3, 60, 2, 0)]);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(*probe.notes.lock().unwrap(), [(0, 3, 60, 2, 0), (1, 0, 60, 2, 0), (0, 0, 60, 7, 1), (1, 16, 60, 7, 1)]);
+    }
+
+    #[test]
+    fn reset_releases_remaining_overlaps_once_before_restart() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(0, 60, 0.8, 2);
+        p.start(1, 60, 0.8, 7);
+        p.start(2, 60, 0.8, 4);
+        p.start(3, 64, 0.8, 5);
+        Instrument::note_off(&mut p, 20, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        probe.notes.lock().unwrap().clear();
+        // One release is already queued, and a not-yet-delivered note must be discarded.
+        Instrument::note_off(&mut p, 50, 60);
+        p.start(50, 67, 0.8, 0);
+        Instrument::reset(&mut p);
+        Instrument::reset(&mut p);
+        p.start(0, 60, 0.8, 1);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(*probe.notes.lock().unwrap(), [(1, 0, 60, 7, 1), (1, 0, 60, 4, 2), (1, 0, 64, 5, 3), (0, 0, 60, 1, 4)]);
+        Instrument::note_off(&mut p, 10, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(probe.notes.lock().unwrap().last().copied(), Some((1, 10, 60, 1, 4)));
+        assert!(p.note_ids.held.is_empty());
+    }
+
+    /// The engine closes one voice per choke; a cut group forwards one choke/off for each affected voice.
+    #[test]
+    fn chokes_release_overlaps_one_at_a_time_before_retrigger() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(0, 60, 0.8, 2);
+        p.start(1, 60, 0.8, 7);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        Instrument::choke(&mut p, 0, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(p.note_ids.held.len(), 1);
+        assert_eq!(p.note_ids.held[0], (60, 1, 7));
+        Instrument::choke(&mut p, 0, 60);
+        p.start(0, 60, 0.8, 4);
+        Instrument::note_off(&mut p, 10, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(&probe.notes.lock().unwrap()[2..], &[
+            (1, 0, 60, 2, 0), (1, 0, 60, 7, 1), (0, 0, 60, 4, 2), (1, 10, 60, 4, 2),
+        ]);
+        assert!(p.note_ids.held.is_empty());
+    }
+
+    #[test]
+    fn reactivation_and_state_load_preserve_the_engines_pending_note_ends() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(0, 60, 0.8, 2);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert!(p.activate(44100));
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        p.start(0, 60, 0.8, 7);
+        Instrument::note_off(&mut p, 10, 60);
+        Instrument::note_off(&mut p, 20, 60);
+        Instrument::process(&mut p, 44100, &mut l, &mut r);
+        assert_eq!(*probe.notes.lock().unwrap(), [
+            (0, 0, 60, 2, 0), (0, 0, 60, 7, 1), (1, 10, 60, 2, 0), (1, 20, 60, 7, 1),
+        ]);
+        assert!(p.note_ids.held.is_empty());
     }
 
     /// Context menus (spec §9): the plug-in's side of `IComponentHandler3` and `IContextMenu`, as the test plug-in's
@@ -1178,13 +1270,82 @@ mod window {
 /// the same one.
 #[test]
 fn notes_go_on_their_midi_channel() {
-    let mut ids = NoteIds { ids: [-1; 128], next: 0, chs: [0; 128] };
+    let mut ids = NoteIds::new();
     let on = ids.event(Note { time: 0, kind: NoteKind::On, key: 60, velocity: 1.0, ch: 3 }).expect("on");
     let off = ids.event(Note { time: 0, kind: NoteKind::Off, key: 60, velocity: 0.0, ch: 0 }).expect("off");
     let plain = ids.event(Note { time: 0, kind: NoteKind::On, key: 62, velocity: 1.0, ch: 0 }).expect("on");
     unsafe {
         assert_eq!((on.event.note_on.channel, off.event.note_off.channel, plain.event.note_on.channel), (3, 3, 0));
     }
+}
+
+#[test]
+fn note_off_releases_the_started_voice() {
+    let mut ids = NoteIds::new();
+    for key in [53, 41, 41, 54, 41] {
+        let on = ids.event(Note { time: 0, kind: NoteKind::On, key, velocity: 0.8, ch: 2 }).unwrap();
+        let off = ids.event(Note { time: 200, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 }).unwrap();
+        unsafe {
+            assert!(on.event.note_on.note_id >= 0);
+            assert_eq!(off.event.note_off.note_id, on.event.note_on.note_id);
+            assert_eq!(off.event.note_off.channel, on.event.note_on.channel);
+            assert_eq!(off.event.note_off.pitch, on.event.note_on.pitch);
+        }
+        let tuning = ids.event(Note { time: 201, kind: NoteKind::Tune, key, velocity: 1.0, ch: 2 }).unwrap();
+        unsafe { assert_eq!(tuning.event.note_expression_value.note_id, on.event.note_on.note_id); }
+        assert!(ids.held.is_empty());
+    }
+    let orphan = ids.event(Note { time: 202, kind: NoteKind::Off, key: 60, velocity: 0.0, ch: 0 }).unwrap();
+    unsafe { assert_eq!(orphan.event.note_off.note_id, -1); }
+}
+
+#[test]
+fn overlapping_notes_keep_their_ids_and_channels() {
+    let mut ids = NoteIds::new();
+    assert!(ids.event(Note { time: 0, kind: NoteKind::Tune, key: 60, velocity: 1.0, ch: 0 }).is_none());
+    let mut started = Vec::new();
+    for (key, ch) in [(60, 2), (64, 4), (60, 7)] {
+        let on = ids.event(Note { time: 0, kind: NoteKind::On, key, velocity: 0.8, ch }).unwrap();
+        started.push(unsafe { on.event.note_on.note_id });
+    }
+    for (key, ch, id) in [(64, 4, started[1]), (60, 2, started[0]), (60, 7, started[2])] {
+        let off = ids.event(Note { time: 17, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 }).unwrap();
+        unsafe {
+            assert_eq!((off.event.note_off.pitch, off.event.note_off.channel, off.event.note_off.note_id), (i16::from(key), ch, id));
+        }
+        assert_eq!(off.sample_offset, 17);
+        let tuning = ids.event(Note { time: 18, kind: NoteKind::Tune, key: 60, velocity: 1.0, ch: 0 }).unwrap();
+        unsafe { assert_eq!(tuning.event.note_expression_value.note_id, started[2]); }
+    }
+    assert!(ids.held.is_empty());
+}
+
+#[test]
+fn note_ids_wrap_without_becoming_negative() {
+    let mut ids = NoteIds::new();
+    ids.next = i32::MAX;
+    for (key, expected) in [(60, i32::MAX), (62, 0)] {
+        let on = ids.event(Note { time: 0, kind: NoteKind::On, key, velocity: 0.8, ch: 0 }).unwrap();
+        let off = ids.event(Note { time: 1, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 }).unwrap();
+        unsafe {
+            assert_eq!(on.event.note_on.note_id, expected);
+            assert_eq!(off.event.note_off.note_id, expected);
+        }
+    }
+}
+
+#[test]
+fn held_note_ids_outlive_the_voice_count_estimates() {
+    let mut ids = NoteIds::new();
+    let count = os_engine::voices::MAX_VOICES + 32;
+    for _ in 0..count {
+        ids.event(Note { time: 0, kind: NoteKind::On, key: 60, velocity: 0.8, ch: 3 }).unwrap();
+    }
+    for expected in 0..count {
+        let off = ids.event(Note { time: 0, kind: NoteKind::Off, key: 60, velocity: 0.0, ch: 0 }).unwrap();
+        unsafe { assert_eq!(off.event.note_off.note_id, expected as i32); }
+    }
+    assert!(ids.held.is_empty());
 }
 
 /// The notes among a processor's output events: ons, offs and a note on of velocity 0 as an off; other events are
