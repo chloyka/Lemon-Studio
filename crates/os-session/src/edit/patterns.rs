@@ -141,7 +141,11 @@ pub fn split_by_channel(s: &mut crate::session::Session, cur: u16) {
         let mut clips = Vec::with_capacity(a.clips.len());
         for c in std::mem::take(&mut a.clips) {
             if c.source == ClipSource::Pattern(cur) {
-                clips.extend((1..=k).map(|j| os_model::Clip { source: ClipSource::Pattern(cur + j), ..c }));
+                for j in 1..=k {
+                    let mut copy = c;
+                    copy.source = ClipSource::Pattern(cur + j);
+                    clips.push(copy);
+                }
             }
             clips.push(c);
         }

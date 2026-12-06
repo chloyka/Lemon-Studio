@@ -47,7 +47,7 @@ pub fn child_main(args: &[String]) -> ! {
                 std::mem::forget(lib);
                 out
             }
-            Err(e) => serde_json::json!({ "ok": false, "error": e, "crashed": os_host::guard::tripped() }),
+            Err(_) => serde_json::json!({ "ok": false, "error": "PLUGIN_LOAD_FAILED", "crashed": os_host::guard::tripped() }),
         },
         _ => serde_json::json!({ "ok": false, "error": format!("usage: {ARG} clap|vst3|vst2|native <path>") }),
     };
@@ -74,7 +74,7 @@ fn parse(line: &str) -> Scanned {
         let plugins = serde_json::from_value::<Vec<Record>>(v["plugins"].clone()).unwrap_or_default();
         return Scanned::ok(plugins);
     }
-    let error = v["error"].as_str().unwrap_or("the plugin did not load").to_string();
+    let error = "PLUGIN_SCAN_FAILED";
     Scanned::failed(if v["crashed"].as_bool() == Some(true) { Status::Crashed } else { Status::Error }, error)
 }
 
@@ -233,8 +233,8 @@ mod tests {
         let ok = parse(r#"{"ok":true,"plugins":[{"id":"a","name":"A","vendor":"V","version":"1","features":["instrument"],"kind":"instrument"}]}"#);
         assert_eq!(ok.status, Status::Ok);
         assert_eq!(ok.plugins[0].name, "A");
-        let bad = parse(r#"{"ok":false,"error":"no clap_entry","crashed":false}"#);
-        assert_eq!((bad.status, bad.error.as_str()), (Status::Error, "no clap_entry"));
+        let bad = parse(r#"{"ok":false,"error":"CANARY_PRIVATE_SDK_ERROR","crashed":false}"#);
+        assert_eq!((bad.status, bad.error.as_str()), (Status::Error, "PLUGIN_SCAN_FAILED"));
         assert_eq!(parse(r#"{"ok":false,"error":"x","crashed":true}"#).status, Status::Crashed);
         assert_eq!(parse("garbage").status, Status::Error);
     }
@@ -279,7 +279,7 @@ mod tests {
         let r = scan_file(&bundle, Format::Vst2);
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert_eq!(r.status, Status::Unsupported);
-            assert!(r.error.contains("Intel Macs only"), "{}", r.error);
+            assert!(r.error == "PLUGIN_FORMAT_UNSUPPORTED", "{}", r.error);
         } else {
             assert_ne!(r.status, Status::Unsupported);
         }

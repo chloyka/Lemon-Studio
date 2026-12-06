@@ -43,7 +43,8 @@ pub struct Client {
 }
 
 /// A JSON-RPC error: its code and message.
-pub struct Fail(i64, String);
+#[derive(Debug)]
+pub struct Fail(pub i64, pub String);
 
 const PARSE: i64 = -32700;
 const INVALID: i64 = -32600;
@@ -122,6 +123,10 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
         c.token = None;
     }
     let by = By::Client(c.name.clone());
+    if ses.export.is_some() && matches!(m, "apply" | "accept" | "undo" | "redo" | "propose" | "midi_target") {
+        crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+        return Err(super::plugin_access::fail("PLUGIN_BUSY_PLAYBACK"));
+    }
     let out = match m {
         "hello" => {
             if let Some(n) = params.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
@@ -136,7 +141,29 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
             let names = |v: &[crate::plugins::Available]| v.iter().map(|a| a.desc.name.clone()).collect::<Vec<_>>();
             Ok(json!({ "instruments": names(&ses.plugins.available), "effects": names(&ses.plugins.effects) }))
         }
-        "params" => params_of(ses, uint(params, "owner")? as u32),
+        "params" | "plugin_capabilities" | "plugin_params_set" | "plugin_state_save" | "plugin_state_load" | "plugin_operation_status" => {
+            use crate::panic_log::{record, Event};
+            let write = matches!(m, "plugin_params_set" | "plugin_state_save" | "plugin_state_load");
+            record(Event::ControlStart);
+            if write {
+                if let Err(e) = need(c, Level::Edit) { record(Event::ControlFailed); return Err(e); }
+            }
+            let result = match m {
+                "params" => super::plugin_access::params(ses, params),
+                "plugin_capabilities" => super::plugin_access::capabilities(ses, params),
+                "plugin_params_set" => super::plugin_access::set_params(ses, &by, params),
+                "plugin_state_save" => super::plugin_access::save_state(ses, params),
+                "plugin_state_load" => super::plugin_access::load_state(ses, &by, params),
+                _ => params.get("operation").and_then(Value::as_str).ok_or_else(|| super::plugin_access::fail("PLUGIN_OPERATION_UNKNOWN")).and_then(|id| ses.control.plugin_access.status(id)),
+            };
+            record(if result.is_err() { Event::PluginControlFailed } else { match m {
+                "plugin_state_save" => Event::PluginStateSave,
+                "plugin_state_load" => Event::PluginStateLoad,
+                _ => Event::PluginControlRead,
+            }});
+            if write && result.is_ok() { ses.touched.repaint = true; }
+            result
+        },
         "history" => {
             let h = &ses.history;
             let steps: Vec<Value> = h.entries(&ses.settings).into_iter().map(|(k, name)| json!({ "step": k, "name": name, "undone": h.undone(k) })).collect();
@@ -192,6 +219,7 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
         }
         "undo" | "redo" => {
             need(c, Level::Edit)?;
+            crate::history::check_plugin_step(ses, m == "redo")?;
             let name = if m == "undo" { crate::history::undo_in(ses) } else { crate::history::redo_in(ses) };
             if let Some(n) = &name {
                 let tempo = ses.tempo();
@@ -240,40 +268,6 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
     out
 }
 
-/// The parameters of the plugin playing channel or slot `owner`.
-fn params_of(ses: &mut Session, owner: u32) -> Result<Value, Fail> {
-    let key = super::command::owner_key(&*ses, owner).ok_or_else(|| bad(format!("no channel or slot plugin {owner}")))?;
-    let h = ses.plugins.hosted.get(&key).ok_or_else(|| failed(format!("{owner} is not played by a hosted plugin")))?;
-    let p = h.plugin.lock().map_err(|_| failed("the plugin is busy"))?;
-    let mut list = Vec::new();
-    for i in 0..p.param_count() {
-        let Some(info) = p.param_info(i) else { continue };
-        if info.hidden {
-            continue;
-        }
-        let v = p.param_value(info.id);
-        if let Some(v) = v {
-            ses.control.saw_param(owner, info.id, v);
-        }
-        list.push(json!({
-            "id": info.id,
-            "name": info.name,
-            "group": info.group,
-            "unit": info.unit,
-            "value": v,
-            "text": v.and_then(|v| p.param_text(info.id, v)),
-            "min": info.min,
-            "max": info.max,
-            "default": info.default,
-            "steps": info.steps,
-            "list": info.enumerated,
-            "automatable": info.automatable,
-            "read_only": info.read_only,
-        }));
-    }
-    Ok(json!({ "owner": owner, "plugin": h.name, "params": list }))
-}
-
 /// Gives each `SetParam` its value before (`from`), read from the plugin.
 pub fn fill_params(ses: &mut Session, cmds: &mut [Command]) -> Result<(), String> {
     for c in cmds.iter_mut() {
@@ -283,7 +277,7 @@ pub fn fill_params(ses: &mut Session, cmds: &mut [Command]) -> Result<(), String
                 .plugins
                 .hosted
                 .get(&key)
-                .and_then(|h| h.plugin.lock().ok()?.param_value(*param))
+                .and_then(|h| h.plugin.try_lock().ok()?.param_value(*param))
                 .ok_or_else(|| format!("{owner} has no parameter {param}"))?;
             *from = Some(v);
             ses.control.saw_param(*owner, *param, v);
