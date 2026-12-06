@@ -18,7 +18,7 @@ The design is in the specs repository's `roadmap/control-plane.md`.
 | `--serve <socket> [project.flp]` | No window: the app opens the project (or a new one) and answers clients until the process ends. |
 | `--serve-midi` | With `--serve`: the enabled MIDI inputs (Settings > MIDI) are opened, and their notes play the channel `midi_target` names. |
 | `--control-level read\|propose\|edit` | What clients may do; `edit` by default. |
-| `--control-write-root <directory>` | An existing absolute directory that authorizes scoped plugin-state output. Requests cannot grant this authority. |
+| `--control-write-root <directory>` | An existing absolute directory that authorizes scoped writes: plugin states, live exports and `save_project`. Requests cannot grant this authority. |
 | `--control-token <token>` | The token clients give in `hello`. A port gets a new random one each run without it (the hint bar and the terminal show it); a socket path needs none unless one is given. |
 
 A socket path is made readable and writable by your user only. A port listens on 127.0.0.1, so only this computer
@@ -51,7 +51,7 @@ set) and `%APPDATA%\Lemon Studio\` on Windows; `OPENSTUDIO_USER_DIR` overrides i
 
 | Level | Allows |
 |---|---|
-| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `plugin_capabilities`, `plugin_operation_status`, `history`, `events`, `proposals` |
+| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `plugin_capabilities`, `plugin_operation_status`, `workflow_capabilities`, `export_status`, `transport`, `history`, `events`, `proposals` |
 | `propose` | the above, and `propose`: the app asks the user to Apply or Discard each proposal |
 | `edit` | everything, including `apply`, `begin`, `end`, `accept`, `discard`, `undo`, `redo`, `save` and `midi_target` |
 
@@ -79,12 +79,13 @@ says that they were. Without a window (`--serve`) the client saves directly.
 | `save` | `path` (else the project's file) | `saved` or `asked`, with the path |
 | `midi_target` | `channel` (`null`: none) | Nothing. Without a window, the channel the MIDI inputs' notes play (with one, its selected channel decides) |
 
-Errors use JSON-RPC's codes (-32700 parse error, -32600 invalid request, -32601 no such method, -32602 invalid
-params) and two of their own: -32000 when a command fails (an id that names nothing, a value out of range; nothing is
-changed) and -32001 when the client's level does not allow the method or a scoped write has no authority. The native
-plugin methods below add -32002 (busy or pending work), -32003 (the plugin is no longer the instance asked for) and
--32004 (parameter IDs not discovered yet); their messages are fixed codes, never a plugin's own error text. A request
-without an `id` is a notification and gets no answer.
+Errors use JSON-RPC's codes (-32700 parse error, -32600 invalid request, -32601 no such method, -32602 invalid params)
+and two of their own: -32000 when a command fails (an id that names nothing, a value out of range; nothing is changed)
+and -32001 when the client's level does not allow the method or a plugin-state write has no authority. The native plugin
+methods below add -32002 (busy or pending work), -32003 (the plugin is no longer the instance asked for) and -32004
+(parameter IDs not discovered yet); their messages are fixed codes, never a plugin's own error text. A live window
+workflow that is allowed and well-formed but fails, a missing write root included, answers -32000 with a fixed code. A
+request without an `id` is a notification and gets no answer.
 
 ## Ids
 
@@ -286,6 +287,58 @@ call("apply", commands=[
 ])
 ```
 
+## Live window workflows
+
+These methods require the windowed host; the standalone session server does not provide them. Read
+`workflow_capabilities` before use. The reply distinguishes support for plugin editors, availability of scoped writes
+and direct save, output-rate semantics, and process-local operation history. Configure `--control-write-root` at startup
+to allow writes. A request cannot grant itself file authority. Direct save and export require stopped playback, settled
+plugin ownership, and no pending host edits, project load or other export.
+
+| Method | Level | Parameters and result |
+|---|---|---|
+| `workflow_capabilities` | read | No parameters; supported operations, write scope, render budget and history limit |
+| `export_start` | edit | `request_id`, absolute `.wav` `path`, `mode`; returns an operation record |
+| `export_status` | read | Exactly one of `operation` or `request_id`; current operation record |
+| `export_cancel` | edit | `operation`; requests cancellation and returns its current record |
+| `save_project` | edit | Absolute `.lemon` or `.flp` `path`, optional `overwrite`; saves without a dialog |
+| `plugin_editor` | edit | `owner`, `open`; opens or closes that channel, effect slot or container member's editor |
+| `transport` | read | No parameters; state, mode, pattern ID, tick, PPQ and tempo |
+| `play` | edit | Optional `mode` (`song`/`pattern`), `pattern` ID and `from` tick; returns transport state |
+| `pause`, `stop` | edit | No parameters; returns transport state |
+| `select` | edit | Optional `pattern` ID, `channel` ID and `piano_roll` boolean; returns selection |
+
+Transport and selection are GUI operations, not undo steps. Their mutations are refused during export. Unknown
+parameters are rejected. The transport adaptation builds on
+[calvinw's GPL-3.0-or-later implementation](https://github.com/calvinw/Lemon-Studio/commit/ad065b7b1014e7b2452ea1dd5a4bdcf14461c104).
+`state` also includes `start_values`, the project's initial control values. These appear in proposal change comparisons.
+
+`export_start.mode` is `song` or `pattern`; only pattern mode accepts and requires a `pattern` ID. Optional fields are
+`range: [start, end]` in ticks, `tail: cut|ring|wrap` (default `ring`), `depth: 24|"float32"` (default `float32`),
+`rate` (44100, 48000, 88200, 96000 or 192000), and booleans `split`, `split_master`, `insert_fx`, `master_fx`, `hq`,
+`overwrite`. The defaults are false for split/overwrite and true for the others. Output rate resamples encoded audio;
+plugins continue processing at the device rate. A conservative 512 MiB estimate includes render buffers, seek work,
+ring-out and extra output resampling buffers. It is not a process-memory limit for plugins or encoders.
+
+With `tail: cut`, the range is strictly `[start, end)`. Existing ring/wrap rendering can include clips that start at or
+after `end` while rendering the tail. Use `cut` when no material outside the range should be included. A successful
+plugin state load does not prove its asynchronous sample loading has finished; validate a short render before a final
+export. The primary mix is always written; silent split stems may be omitted.
+
+The caller supplies a 1–64 character ASCII `request_id` (letters, digits, `_`, `-`). Identical IDs and payloads return
+the original operation, including after failure; a different payload conflicts. Reconcile a lost response by querying
+that ID, not by repeating a mutation. A deliberate new attempt needs a new ID. The host keeps 64 records for this
+process only. Handles are not durable across restart. Status is `running`, `completed`, `failed` or `cancelled`; failure
+uses a fixed `error_code`. Cancellation stays pending until the worker reports its outcome, and completed encoding can
+win a late cancellation. A publication failure can return `partial: true` and already-published `files`.
+
+Files are staged privately beside the destination. No-overwrite publication currently requires a filesystem with
+hard-link support; FAT/exFAT and some network volumes are unsupported. Overwrite is explicit. A project overwrite keeps
+the normal app backup of the final destination, using the user's backup-folder setting. The legacy `save` method still
+asks the user when a window is open. A split export replaces only the files it produces; old unmatched stems remain.
+A process crash can leave a `.lemon-control-*` staging directory. Inspect it before removing it; the app does not
+automatically delete recovered work. GUI export errors display the same fixed codes returned through this interface.
+
 ## Native plugin control
 
 These methods operate on any hosted plugin that exposes parameters or state through its format. They do not
@@ -356,5 +409,5 @@ export. There is no automatic upload.
 - Some plugin states the interface stores are written outside commands: a container's members', FL Studio's native
   plugins' and 3x Osc's sample. `set_plugin_state` replaces a running plugin's whole state.
 - Commands for channel envelopes, loading a preset by name and sample tags.
-- Rendering through the control plane, and pushing events to clients (they poll `events`). A parameter changed in a
+- Headless control-plane rendering and pushing events to clients (they poll `events`). A parameter changed in a
   plugin's window is an undo step but not an `edit` event.

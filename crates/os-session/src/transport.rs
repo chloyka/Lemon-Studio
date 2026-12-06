@@ -127,6 +127,7 @@ pub struct Shared {
     sample_rate: AtomicU32,
     /// An export is running, its progress in 1/1000 of the song, and its outcome once done.
     exporting: AtomicBool,
+    export_cancel: AtomicBool,
     export_permille: AtomicU32,
     /// Abort (`Transport::abort_export`): the running export stops at its next block.
     export_abort: AtomicBool,
@@ -566,7 +567,7 @@ impl Starts {
 }
 
 /// An export renders at most this long past the song's end (instruments that never report silence).
-const EXPORT_TAIL_MAX_SECS: u64 = 30;
+pub const EXPORT_TAIL_MAX_SECS: u64 = 30;
 
 /// Hosted instruments by rack row, and hosted mixer effects by (track, slot).
 #[derive(Default)]
@@ -724,6 +725,7 @@ impl Transport {
         self.shared.state.store(STOPPED, Ordering::Release);
         self.shared.export_permille.store(0, Ordering::Relaxed);
         self.shared.export_abort.store(false, Ordering::Relaxed);
+        self.shared.export_cancel.store(false, Ordering::Release);
         self.shared.exporting.store(true, Ordering::Release);
         let _ = self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job)));
     }
@@ -746,6 +748,11 @@ impl Transport {
             return Export::Running(self.shared.export_permille.load(Ordering::Relaxed) as f32 / 1000.0);
         }
         Export::Idle
+    }
+
+    /// Requests cancellation between render chunks. A write already in progress may finish successfully.
+    pub fn cancel_export(&self) {
+        self.shared.export_cancel.store(true, Ordering::Release);
     }
 
     /// Start (or restart) playback from `start_tick`; replaces whatever is playing or paused. The transport settings
@@ -1661,6 +1668,9 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     let mut audio: Vec<f32> = Vec::with_capacity(2 * (len as usize + rate as usize));
     let mut aborted = false;
     loop {
+        if shared.export_cancel.load(Ordering::Acquire) {
+            return Err("EXPORT_CANCELLED".into());
+        }
         let done = e.render_ticks(32, &mut audio);
         let frames = audio.len() as u64 / 2;
         shared.export_permille.store((frames * 1000 / len).min(999) as u32, Ordering::Relaxed);
@@ -1674,6 +1684,9 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     }
     let tracks = e.take_track_audio();
     drop(e);
+    if shared.export_cancel.load(Ordering::Acquire) {
+        return Err("EXPORT_CANCELLED".into());
+    }
     if aborted {
         // What was rendered, cut there (spec: audio/export.md §1d).
         let frames = audio.len() as u64 / 2;
@@ -3591,6 +3604,56 @@ mod tests {
         let secs = (bytes.len() - 44) as f64 / 8.0 / 48000.0;
         assert!(secs < 1.8, "cut short: {secs} s");
         assert_eq!(t.state(), State::Stopped);
+    }
+
+    #[test]
+    fn export_cancellation_stops_the_worker_before_file_writes() {
+        struct Waiting {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl os_engine::HostedEffect for Waiting {
+            fn process_fx(&mut self, _rate: u32, _left: &mut [f32], _right: &mut [f32]) {
+                if !self.entered.swap(true, Ordering::AcqRel) {
+                    let deadline = Instant::now();
+                    while !self.release.load(Ordering::Acquire) && deadline.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+        let (_, project) = looping_engine();
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let t = Transport::new(None);
+        t.set_effects(vec![(
+            0,
+            0,
+            Arc::new(Mutex::new(Waiting { entered: entered.clone(), release: release.clone() })) as SharedEffect,
+        )]);
+        let path = std::env::temp_dir().join(format!("lemon-cancel-test-{}.wav", std::process::id()));
+        t.export(&project, PlayMode::Pattern(1), 48000, crate::export::Job::wav(&path));
+        let start = Instant::now();
+        while !entered.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.cancel_export();
+        release.store(true, Ordering::Release);
+        loop {
+            match t.export_status() {
+                Export::Done(r) => {
+                    assert_eq!(r, Err("EXPORT_CANCELLED".into()));
+                    break;
+                }
+                _ => {
+                    assert!(start.elapsed() < Duration::from_secs(15));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        assert_eq!(t.state(), State::Stopped);
+        assert!(!path.exists());
     }
 
     /// Playback started in the middle of the song comes in from silence over the fade, then at full level.

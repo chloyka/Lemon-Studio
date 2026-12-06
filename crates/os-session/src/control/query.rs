@@ -138,6 +138,9 @@ pub fn project_in(s: &crate::session::Session, selected: usize) -> Value {
         "swing": f64::from(p.swing.unwrap_or(0)) / 128.0,
         "main_volume": f64::from(p.main_volume.unwrap_or(Project::MAIN_VOLUME_DEFAULT)) / 16000.0,
         "main_pitch": p.main_pitch.unwrap_or(0),
+        // Same encoded targets and normalized values that `set_start_value` accepts. Keep unsupported targets
+        // visible with null values, so an existing initialization is never mistaken for an absent one.
+        "start_values": p.init_controls.iter().map(|c| json!({"target": c.target, "value": c.unit()})).collect::<Vec<_>>(),
         "info": { "title": i.title, "author": i.author, "genre": i.genre, "comments": i.comments, "url": i.url },
         "file": s.path.as_ref().map(|p| p.display().to_string()),
         "song_mode": s.song_mode(),
@@ -213,5 +216,41 @@ fn diff(path: &str, a: &Value, b: &Value, out: &mut Vec<Change>) {
             _ => out.push(Change { path: path.to_string(), before: a.clone(), after: b.clone() }),
         },
         _ => out.push(Change { path: path.to_string(), before: a.clone(), after: b.clone() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use os_model::{target, InitControl};
+
+    #[test]
+    fn start_values_use_command_units_and_preserve_unsupported_targets() {
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut session = crate::session::Session::new(
+            crate::projects::default_project(&settings),
+            crate::transport::Transport::new(None),
+            settings,
+        );
+        assert_eq!(project_in(&session, 0)["start_values"], json!([]));
+        let volume = target::mixer(1, target::MIXER_VOLUME);
+        let pan = target::mixer(1, target::MIXER_PAN);
+        let unsupported = target::channel_param(0, 7);
+        let records = vec![
+            InitControl::from_unit(volume, 0.73).unwrap(),
+            InitControl::from_unit(pan, 0.25).unwrap(),
+            InitControl { head: 0, target: unsupported, value: 123 },
+        ];
+        session.project.get_mut().init_controls = records.clone();
+        let state = project_in(&session, 0);
+        assert_eq!(
+            state["start_values"],
+            json!([
+                {"target": volume, "value": 0.73},
+                {"target": pan, "value": 0.25},
+                {"target": unsupported, "value": null},
+            ])
+        );
+        assert_eq!(session.project.init_controls, records, "inspection does not apply or remove initialization");
     }
 }
