@@ -18,7 +18,7 @@ The design is in the specs repository's `roadmap/control-plane.md`.
 | `--serve <socket> [project.flp]` | No window: the app opens the project (or a new one) and answers clients until the process ends. |
 | `--serve-midi` | With `--serve`: the enabled MIDI inputs (Settings > MIDI) are opened, and their notes play the channel `midi_target` names. |
 | `--control-level read\|propose\|edit` | What clients may do; `edit` by default. |
-| `--control-write-root <directory>` | An existing absolute directory that authorizes scoped plugin-state output. Requests cannot grant this authority. |
+| `--control-write-root <directory>` | An existing absolute directory that authorizes scoped writes: plugin states, live exports and `save_project`. Requests cannot grant this authority. |
 | `--control-token <token>` | The token clients give in `hello`. A port gets a new random one each run without it (the hint bar and the terminal show it); a socket path needs none unless one is given. |
 
 A socket path is made readable and writable by your user only. A port listens on 127.0.0.1, so only this computer
@@ -51,7 +51,7 @@ set) and `%APPDATA%\Lemon Studio\` on Windows; `OPENSTUDIO_USER_DIR` overrides i
 
 | Level | Allows |
 |---|---|
-| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `plugin_capabilities`, `plugin_operation_status`, `history`, `events`, `proposals` |
+| `read` | `hello`, `state`, `notes`, `plugins`, `params`, `plugin_capabilities`, `plugin_operation_status`, `workflow_capabilities`, `export_status`, `transport`, `history`, `events`, `proposals` |
 | `propose` | the above, and `propose`: the app asks the user to Apply or Discard each proposal |
 | `edit` | everything, including `apply`, `begin`, `end`, `accept`, `discard`, `undo`, `redo`, `save` and `midi_target` |
 
@@ -79,12 +79,13 @@ says that they were. Without a window (`--serve`) the client saves directly.
 | `save` | `path` (else the project's file) | `saved` or `asked`, with the path |
 | `midi_target` | `channel` (`null`: none) | Nothing. Without a window, the channel the MIDI inputs' notes play (with one, its selected channel decides) |
 
-Errors use JSON-RPC's codes (-32700 parse error, -32600 invalid request, -32601 no such method, -32602 invalid
-params) and two of their own: -32000 when a command fails (an id that names nothing, a value out of range; nothing is
-changed) and -32001 when the client's level does not allow the method or a scoped write has no authority. The native
-plugin methods below add -32002 (busy or pending work), -32003 (the plugin is no longer the instance asked for) and
--32004 (parameter IDs not discovered yet); their messages are fixed codes, never a plugin's own error text. A request
-without an `id` is a notification and gets no answer.
+Errors use JSON-RPC's codes (-32700 parse error, -32600 invalid request, -32601 no such method, -32602 invalid params)
+and two of their own: -32000 when a command fails (an id that names nothing, a value out of range; nothing is changed)
+and -32001 when the client's level does not allow the method or a plugin-state write has no authority. The native plugin
+methods below add -32002 (busy or pending work), -32003 (the plugin is no longer the instance asked for) and -32004
+(parameter IDs not discovered yet); their messages are fixed codes, never a plugin's own error text. A live window
+workflow that is allowed and well-formed but fails, a missing write root included, answers -32000 with a fixed code. A
+request without an `id` is a notification and gets no answer.
 
 ## Ids
 
