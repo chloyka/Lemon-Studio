@@ -22,8 +22,8 @@ use vst3_sys::base::{
 };
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
-    BusDirection, BusInfo, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController,
-    IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessSetup, RoutingInfo,
+    BusDirection, BusInfo, Event, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController,
+    IEventList, IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessSetup, RoutingInfo,
     SpeakerArrangement, TChar,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID, VST3};
@@ -56,6 +56,10 @@ pub struct Probe {
     pub controller: AtomicUsize,
     /// Each process call's context: (state, tempo, project time in quarter notes, in samples, bar start, cycle end).
     pub contexts: Mutex<Vec<(u32, f64, f64, i64, f64, f64)>>,
+    /// Opt-in event input for synthetic note-delivery tests.
+    pub note_input: AtomicBool,
+    /// Synthetic (type, sample offset, pitch, channel, id) events received by the processor.
+    pub notes: Mutex<Vec<(u16, i32, i16, i16, i32)>>,
 }
 
 impl Probe {
@@ -269,19 +273,19 @@ impl IComponent for Component {
         kNotImplemented
     }
 
-    unsafe fn get_bus_count(&self, type_: MediaType, _dir: BusDirection) -> i32 {
-        // One stereo audio input and output, no event buses.
-        i32::from(type_ == 0)
+    unsafe fn get_bus_count(&self, type_: MediaType, dir: BusDirection) -> i32 {
+        // One stereo audio input and output; note tests opt into an event input.
+        i32::from(type_ == 0 || (type_ == 1 && dir == 0 && self.probe.note_input.load(Ordering::Relaxed)))
     }
 
     unsafe fn get_bus_info(&self, type_: MediaType, dir: BusDirection, index: i32, info: *mut BusInfo) -> tresult {
-        if type_ != 0 || index != 0 {
+        if unsafe { self.get_bus_count(type_, dir) } == 0 || index != 0 {
             return kInvalidArgument;
         }
         let info = unsafe { &mut *info };
-        info.media_type = 0;
+        info.media_type = type_;
         info.direction = dir;
-        info.channel_count = 2;
+        info.channel_count = if type_ == 0 { 2 } else { 16 };
         copy_w(&mut info.name, if dir == 0 { "In" } else { "Out" });
         info.bus_type = 0;
         info.flags = 1;
@@ -357,6 +361,18 @@ impl IAudioProcessor for Component {
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &mut *data };
+        if let Some(events) = d.input_events.upgrade() {
+            for i in 0..unsafe { events.get_event_count() } {
+                let mut e: Event = unsafe { std::mem::zeroed() };
+                if unsafe { events.get_event(i, &mut e) } != kResultOk { continue; }
+                let (pitch, channel, id) = match e.type_ {
+                    0 => { let n = unsafe { e.event.note_on }; (n.pitch, n.channel, n.note_id) }
+                    1 => { let n = unsafe { e.event.note_off }; (n.pitch, n.channel, n.note_id) }
+                    _ => continue,
+                };
+                self.probe.notes.lock().unwrap().push((e.type_, e.sample_offset, pitch, channel, id));
+            }
+        }
         if !d.context.is_null() {
             let c = unsafe { &*d.context };
             let e = (c.state, c.tempo, c.project_time_music, c.project_time_samples, c.bar_position_music, c.cycle_end_music);

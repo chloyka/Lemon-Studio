@@ -15,6 +15,7 @@ pub mod fl_state;
 mod host;
 pub mod preset;
 
+use std::collections::VecDeque;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -628,7 +629,7 @@ impl Plugin {
                 bus_in: Vec::new(),
                 bus_out: Vec::new(),
                 queue: Vec::with_capacity(256),
-                note_ids: NoteIds { ids: [-1; 128], next: 0, chs: [0; 128] },
+                note_ids: NoteIds::new(),
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
@@ -1334,25 +1335,35 @@ struct NoteIds {
     ids: [i32; 128],
     next: i32,
     chs: [u8; 128],
+    /// Held notes in start order (key, id, MIDI channel). Overlapping notes of one key end oldest first.
+    held: VecDeque<(u8, i32, u8)>,
 }
 
 impl NoteIds {
-    /// The VST 3 event of a queued note (spec §5). A note on gets a note id (so its tuning can address it); a note off
-    /// names only its key (id -1), so it ends that key's note as before; a tuning goes to the key's latest note and is
-    /// dropped when the key has none.
+    fn new() -> Self {
+        Self { ids: [-1; 128], next: 0, chs: [0; 128], held: VecDeque::with_capacity(os_engine::voices::MAX_VOICES) }
+    }
+
+    /// The VST 3 event of a queued note (spec §5). A note off carries its note on's id and channel, including when
+    /// several notes share a key. Tuning still addresses the latest note, even during its release tail.
     fn event(&mut self, n: Note) -> Option<Event> {
         let key = usize::from(n.key.min(127));
         let (type_, event) = match n.kind {
             NoteKind::On => {
                 let id = self.next;
-                self.next = (id + 1) & 0x7fff_ffff;
+                self.next = id.wrapping_add(1) & 0x7fff_ffff;
                 self.ids[key] = id;
                 self.chs[key] = n.ch & 15;
+                self.held.push_back((n.key.min(127), id, n.ch & 15));
                 let on = NoteOnEvent { channel: i16::from(n.ch & 15), pitch: i16::from(n.key), tuning: 0.0, velocity: n.velocity, length: 0, note_id: id };
                 (NOTE_ON_EVENT, EventData { note_on: on })
             }
             NoteKind::Off => {
-                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(self.chs[key]), pitch: i16::from(n.key), velocity: 0.0, note_id: -1, tuning: 0.0 } })
+                let (id, ch) = match self.held.iter().position(|n| usize::from(n.0) == key) {
+                    Some(i) => { let (_, id, ch) = self.held.remove(i).unwrap(); (id, ch) }
+                    None => (-1, self.chs[key]),
+                };
+                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(ch), pitch: i16::from(n.key), velocity: 0.0, note_id: id, tuning: 0.0 } })
             }
             NoteKind::Tune => {
                 let id = self.ids[key];
@@ -1561,14 +1572,15 @@ impl os_engine::Instrument for Plugin {
     fn reset(&mut self) {
         self.queue.retain(|n| matches!(n.kind, NoteKind::Off));
         self.sounding = false;
-        let mut sent = [false; 128];
+        let mut sent = [0usize; 128];
         for n in &mut self.queue {
             n.time = 0;
-            sent[usize::from(n.key.min(127))] = true;
+            sent[usize::from(n.key.min(127))] += 1;
         }
-        let held: Vec<u8> = self.ledger.held().collect();
-        for key in held {
-            if !std::mem::replace(&mut sent[usize::from(key.min(127))], true) {
+        for &(key, _, _) in &self.note_ids.held {
+            if sent[usize::from(key)] > 0 {
+                sent[usize::from(key)] -= 1;
+            } else {
                 self.queue.push(Note { time: 0, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 });
             }
         }
