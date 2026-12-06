@@ -8930,6 +8930,7 @@ impl App {
             Action::DragWindow => self.want_drag_window = true,
             Action::Bar(h) => self.bar_hit(h),
             Action::Play => {
+                crate::panic_log::record(crate::panic_log::Event::Play);
                 self.perf_transport();
                 match self.state.session.transport.state() {
                     // Play toggles pause (the position is held in place); Stop rewinds.
@@ -8939,6 +8940,7 @@ impl App {
                 }
             }
             Action::Stop => {
+                crate::panic_log::record(crate::panic_log::Event::Stop);
                 self.perf_transport();
                 self.state.session.transport.stop();
                 self.record_stopped();

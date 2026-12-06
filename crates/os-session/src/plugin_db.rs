@@ -540,8 +540,14 @@ impl Scanned {
         Scanned { status: Status::Ok, error: String::new(), plugins }
     }
 
-    pub fn failed(status: Status, error: impl Into<String>) -> Scanned {
-        Scanned { status, error: error.into(), plugins: Vec::new() }
+    pub fn failed(status: Status, _error: impl Into<String>) -> Scanned {
+        let code = match status {
+            Status::Crashed => "PLUGIN_CRASH",
+            Status::Timeout => "PLUGIN_SCAN_TIMEOUT",
+            Status::Unsupported => "PLUGIN_FORMAT_UNSUPPORTED",
+            _ => "PLUGIN_SCAN_FAILED",
+        };
+        Scanned { status, error: code.into(), plugins: Vec::new() }
     }
 }
 
@@ -1282,7 +1288,7 @@ mod tests {
         let tries = AtomicUsize::new(0);
         let scan = |_: &Path, _: Format| {
             tries.fetch_add(1, Ordering::Relaxed);
-            Scanned::failed(Status::Unsupported, "a 32-bit plugin, which a 64-bit program cannot load")
+            Scanned::failed(Status::Unsupported, "CANARY_PRIVATE_SDK_ERROR: a 32-bit plugin")
         };
         let progress = |_: usize, _: usize, _: &Path| {};
         let first = sweep(&found, &Cache::default(), Mode::Changed, false, 1, &scan, &progress);
@@ -1292,7 +1298,8 @@ mod tests {
         assert_eq!(tries.load(Ordering::Relaxed), 1, "not scanned again with the errors");
         let rows = table(&[], &[], &first, &Prefs::default(), &HashSet::new());
         assert_eq!((rows[0].status.as_str(), rows[0].format, rows[0].dim), ("not supported", "VST2", true));
-        assert!(rows[0].note.contains("32-bit"));
+        assert_eq!(rows[0].note, "PLUGIN_FORMAT_UNSUPPORTED");
+        assert!(!rows[0].note.contains("CANARY_PRIVATE"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

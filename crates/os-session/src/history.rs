@@ -130,6 +130,8 @@ pub struct Step {
     snap: Snap,
     /// Its number, never reused: what the interface keeps for a step is filed under it (`crate::follow`).
     id: u64,
+    /// Only native control RPC edits opt in. Legacy/UI history keeps its existing behavior.
+    plugin_guard: Option<(u32, String)>,
 }
 
 /// The project's undo history (`State::history`).
@@ -312,7 +314,7 @@ pub fn record_named(s: &mut crate::session::Session, name: Cow<'static, str>, sn
     let h = &mut s.history;
     h.steps.truncate(h.done);
     h.next_id += 1;
-    h.steps.push(Step { name, snap, id: h.next_id });
+    h.steps.push(Step { name, snap, id: h.next_id, plugin_guard: None });
     h.done = h.steps.len();
     h.undid = false;
     h.run = None;
@@ -350,6 +352,93 @@ pub fn fill_plugin_side(s: &mut crate::session::Session, fill: u64, state: &[u8]
             }
         }
     }
+}
+
+/// Give a freshly recorded native RPC edit a persistent class guard for undo and redo.
+pub fn guard_newest_plugin_step(s: &mut crate::session::Session, owner: u32, uid: &str) -> Option<u64> {
+    let h = &mut s.history;
+    let step = (h.done == h.steps.len()).then(|| h.steps.last_mut()).flatten()?;
+    step.plugin_guard = Some((owner, uid.to_owned()));
+    Some(step.id)
+}
+
+/// A rejected initial edit must not be replayed by redo. Successful members of a partial parameter batch remain.
+pub fn reject_plugin_edit(s: &mut crate::session::Session, step_id: u64, param: Option<u32>) {
+    use crate::control::{Command, command::Taken};
+    let h = &mut s.history;
+    let Some(index) = h.steps.iter().position(|st| st.id == step_id && st.plugin_guard.is_some()) else { return };
+    let remove = match (param, &mut h.steps[index].snap) {
+        (Some(param), Snap::Commands(commands)) => {
+            commands.retain(|c| !matches!(c, Command::Put(t) if matches!(**t, Taken::Param(_, p, _) if p == param)));
+            commands.is_empty()
+        }
+        (None, _) => true,
+        _ => false,
+    };
+    if remove {
+        h.steps.remove(index);
+        if index < h.done {
+            h.done -= 1;
+        }
+    }
+    h.changes += 1;
+    h.run = None;
+    h.fresh = false;
+}
+
+type PluginHistoryTarget = (os_host::SharedPlugin, crate::control::plugin_access::Target, u64);
+
+fn prepare_plugin_step(
+    s: &mut crate::session::Session,
+    redo: bool,
+) -> Result<Option<PluginHistoryTarget>, crate::control::rpc::Fail> {
+    if s.control.plugin_access.replay_pending() {
+        return Err(crate::control::plugin_access::fail("PLUGIN_OPERATION_PENDING"));
+    }
+    let index = if redo { Some(s.history.done) } else { s.history.done.checked_sub(1) };
+    let guard = index.and_then(|i| s.history.steps.get(i)).and_then(|st| st.plugin_guard.clone().map(|g| (g, st.id)));
+    let Some(((owner, uid), id)) = guard else { return Ok(None) };
+    let (plugin, target) = crate::control::plugin_access::prepare_history(s, owner, uid)?;
+    Ok(Some((plugin, target, id)))
+}
+
+/// A native state replay did not change the plugin (or successfully rolled back). Restore its original side and
+/// cursor, so retrying Undo/Redo remains possible. Project replacement may already have discarded the step.
+pub fn cancel_plugin_state_replay(
+    s: &mut crate::session::Session,
+    step_id: u64,
+    fill: u64,
+    original: &crate::control::command::PluginSide,
+) {
+    use crate::control::{Command, command::Taken};
+    let h = &mut s.history;
+    let Some(index) = h.steps.iter().position(|st| st.id == step_id) else { return };
+    let Snap::Commands(commands) = &mut h.steps[index].snap else { return };
+    let Some(side) = commands.iter_mut().find_map(|c| match c {
+        Command::Put(t) => match &mut **t {
+            Taken::Plugin(_, side) if side.fill == fill => Some(side),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return;
+    };
+    **side = original.clone();
+    if h.done == index {
+        h.done += 1;
+        h.undid = false;
+    } else if h.done == index + 1 {
+        h.done -= 1;
+        h.undid = true;
+    }
+    h.changes += 1;
+    h.run = None;
+    h.fresh = false;
+}
+
+/// The RPC adapter can return a fixed error instead of pretending a guarded undo happened.
+pub fn check_plugin_step(s: &mut crate::session::Session, redo: bool) -> Result<(), crate::control::rpc::Fail> {
+    prepare_plugin_step(s, redo).map(|_| ())
 }
 
 /// The newest step is done with: no button release drops it (`settle`), a client's change, made without a press.
@@ -479,11 +568,15 @@ pub fn knob(s: &mut crate::session::Session, id: KnobId, wheel: bool) {
     }
 }
 
-fn swap_step(s: &mut crate::session::Session, i: usize) {
+fn swap_step(s: &mut crate::session::Session, i: usize, guard: Option<PluginHistoryTarget>) {
     if let Snap::Commands(v) = &mut s.history.steps[i].snap {
         let v = std::mem::take(v);
+        let queue_start = (s.control.params.len(), s.control.states.len());
         let other = crate::control::take_back_in(s, v);
         s.history.steps[i].snap = Snap::Commands(other);
+        if let Some((plugin, target, id)) = guard {
+            crate::control::plugin_access::guard_history_queues(s, &plugin, &target, id, queue_start);
+        }
         s.dirty = true;
         // The interface puts back the rack's view it kept for the step, if it kept one.
         s.touched.rack_step = Some(s.history.steps[i].id);
@@ -496,6 +589,14 @@ fn swap_step(s: &mut crate::session::Session, i: usize) {
 
 /// `undo` in the session.
 pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
+    let guard = match prepare_plugin_step(s, false) {
+        Ok(g) => g,
+        Err(e) => {
+            s.touched.views.push(crate::session::View::Message(e.1));
+            crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+            return None;
+        }
+    };
     let h = &mut s.history;
     if h.done == 0 {
         return None;
@@ -504,18 +605,26 @@ pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
     (h.undid, h.run, h.fresh) = (true, None, false);
     h.changes += 1;
     let i = h.done;
-    swap_step(s, i);
+    swap_step(s, i, guard);
     Some(s.history.steps[i].name.to_string())
 }
 
 /// `redo` in the session.
 pub fn redo_in(s: &mut crate::session::Session) -> Option<String> {
+    let guard = match prepare_plugin_step(s, true) {
+        Ok(g) => g,
+        Err(e) => {
+            s.touched.views.push(crate::session::View::Message(e.1));
+            crate::panic_log::record(crate::panic_log::Event::PluginControlFailed);
+            return None;
+        }
+    };
     let h = &mut s.history;
     if h.done == h.steps.len() {
         return None;
     }
     let i = h.done;
-    swap_step(s, i);
+    swap_step(s, i, guard);
     let h = &mut s.history;
     h.done += 1;
     (h.undid, h.run, h.fresh) = (false, None, false);

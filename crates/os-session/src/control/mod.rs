@@ -16,12 +16,15 @@
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
 pub mod command;
+pub mod file_access;
 pub mod host;
 pub mod ids;
 pub mod query;
 pub mod removal;
 pub mod rpc;
 pub mod server;
+pub mod plugin_access;
+mod state_file;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -108,6 +111,9 @@ const EVENTS_KEPT: usize = 1000;
 #[derive(Debug, Default)]
 pub struct Control {
     pub ids: ids::Ids,
+    /// Trusted process-start scope for new control-plane file writes; never set by a client request.
+    pub write_root: Option<std::path::PathBuf>,
+    pub plugin_access: plugin_access::Access,
     /// Plugins commands added, hosted by the app on its next tick.
     pub host: Vec<HostReq>,
     /// Parameter values commands set, for the app to pass on: (owner, parameter, value).
@@ -180,6 +186,14 @@ impl Control {
         self.known.insert((owner, param), v);
     }
 
+    pub fn forget_param(&mut self, owner: u32, param: u32) {
+        self.known.remove(&(owner, param));
+    }
+
+    pub fn forget_owner_params(&mut self, owner: u32) {
+        self.known.retain(|&(o, _), _| o != owner);
+    }
+
     pub fn event(&mut self, by: &By, kind: &'static str, name: impl Into<String>, ops: Vec<&'static str>) {
         self.seq += 1;
         self.events.push_back(Event { seq: self.seq, by: by.label(), kind, name: name.into(), ops });
@@ -216,6 +230,7 @@ impl Control {
         self.host.clear();
         self.params.clear();
         self.states.clear();
+        self.plugin_access.reset();
         self.known.clear();
         self.proposals.clear();
         self.gestures.clear();
@@ -401,6 +416,9 @@ pub fn take_back_in(s: &mut crate::session::Session, undo: Vec<Command>) -> Vec<
 
 /// `apply` on the session.
 pub fn apply_in(s: &mut crate::session::Session, by: &By, name: Option<&str>, commands: Vec<Command>) -> Result<Vec<serde_json::Value>, String> {
+    if s.control.plugin_access.replay_pending() {
+        return Err("PLUGIN_OPERATION_PENDING".into());
+    }
     if commands.is_empty() {
         return Ok(Vec::new());
     }
@@ -825,6 +843,11 @@ pub fn describe() -> serde_json::Value {
         ("notes", "read", "Read a pattern's notes"),
         ("plugins", "read", "List available instruments and effects"),
         ("params", "read", "List parameters (ranges, units, values) for a plugin owner id"),
+        ("plugin_capabilities", "read", "Read native plugin identity and supported control capabilities while stopped"),
+        ("plugin_params_set", "edit", "Queue identity-guarded parameter changes as one undo step while stopped"),
+        ("plugin_state_save", "edit", "Save a private complete plugin preset inside the configured write root"),
+        ("plugin_state_load", "edit", "Queue an identity-checked complete plugin preset with undo"),
+        ("plugin_operation_status", "read", "Read bounded plugin operation completion; host acceptance is not audio verification"),
         ("history", "read", "Read the undo/redo history"),
         ("events", "read", "Read control-plane events since a sequence number"),
         ("proposals", "read", "List pending proposals"),

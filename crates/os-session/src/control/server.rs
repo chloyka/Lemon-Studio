@@ -69,7 +69,11 @@ pub fn start(at: &str, level: Level, wake: fn()) -> std::io::Result<Server> {
             // A socket left by an earlier run that ended without removing it goes; any other file stays (bind fails).
             use std::os::unix::fs::FileTypeExt;
             if std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_socket()) {
-                let _ = std::fs::remove_file(at);
+                match std::os::unix::net::UnixStream::connect(at) {
+                    Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "CONTROL_ALREADY_RUNNING")),
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => { std::fs::remove_file(at)?; }
+                    Err(e) => return Err(e),
+                }
             }
             let l = std::os::unix::net::UnixListener::bind(at)?;
             // Only this user may connect.
@@ -147,6 +151,8 @@ pub struct Flags {
     pub token: Option<String>,
     /// `--serve-midi`: a session without a window opens the enabled MIDI inputs (spec: ui/midi-settings.md §2).
     pub midi: bool,
+    /// Trusted startup scope for new control-plane file writers, in GUI and headless sessions.
+    pub write_root: Option<std::path::PathBuf>,
 }
 
 impl Flags {
@@ -167,6 +173,16 @@ impl Flags {
                 "--control-level" => {
                     let v = args.get(i + 1).ok_or("--control-level needs read, propose or edit")?;
                     f.level = Some(Level::parse(v).ok_or_else(|| format!("--control-level: {v} is not read, propose or edit"))?);
+                    args.drain(i..i + 2);
+                    continue;
+                }
+                "--control-write-root" => {
+                    let v = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or("WRITE_ROOT_REQUIRED")?;
+                    let p = std::path::PathBuf::from(v);
+                    if !p.is_absolute() { return Err("WRITE_PATH_ABSOLUTE_REQUIRED".into()); }
+                    let p = p.canonicalize().map_err(|_| "WRITE_ROOT_INVALID")?;
+                    if !p.is_dir() { return Err("WRITE_ROOT_INVALID".into()); }
+                    f.write_root = Some(p);
                     args.drain(i..i + 2);
                     continue;
                 }
@@ -197,11 +213,19 @@ impl Server {
 }
 
 /// `--serve`: the app without a window, `project` opened, answering clients until the process is ended.
-pub fn serve_headless(at: &str, level: Level, token: Option<String>, project: Option<std::path::PathBuf>, midi: bool) -> ! {
+pub fn serve_headless(
+    at: &str,
+    level: Level,
+    token: Option<String>,
+    project: Option<std::path::PathBuf>,
+    midi: bool,
+    write_root: Option<std::path::PathBuf>,
+) -> ! {
     // A session of its own: no window, no `App` (control-plane step 8).
     // The user folder's settings, as the window's app reads them.
     let settings = crate::settings_file::SettingsStore::user();
     let mut ses = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(crate::factory_folder::dir(&settings)), settings);
+    ses.control.write_root = write_root;
     // The plugins of the last scan, as the window's app has them before its own scan.
     ses.plugins = crate::project_io::last_scan();
     ses.project.get_mut().work_time = Some(crate::project_info::work_time_now());
@@ -259,4 +283,27 @@ pub fn serve_tick(ses: &mut crate::session::Session) {
     crate::edit::playlist::follow_audio(ses);
     let _ = crate::edit::rack::sync_playback(ses);
     ses.touched = Default::default();
+}
+
+#[cfg(test)]
+mod write_root_flag_tests {
+    use super::Flags;
+    #[test]
+    fn explicit_write_root_is_canonical_and_other_arguments_are_preserved() {
+        let root = std::env::temp_dir();
+        let mut args = vec![
+            "--control".into(),
+            "test.sock".into(),
+            "--control-write-root".into(),
+            root.to_string_lossy().into_owned(),
+            "song.flp".into(),
+        ];
+        let flags = Flags::take(&mut args).unwrap();
+        assert_eq!(flags.write_root, Some(root.canonicalize().unwrap()));
+        assert_eq!(args, vec!["song.flp"]);
+        assert!(Flags::take(&mut vec!["--control-write-root".into()]).is_err());
+        assert!(Flags::take(&mut vec!["--control-write-root".into(), "--control".into()]).is_err());
+        assert!(Flags::take(&mut vec!["--control-write-root".into(), "relative".into()]).is_err());
+        assert!(Flags::take(&mut vec![]).unwrap().write_root.is_none());
+    }
 }

@@ -1849,7 +1849,12 @@ impl Command {
             // A parameter's undo: its other side is the value it moves from.
             Command::Put(t) => match &**t {
                 Taken::Param(owner, param, v) => {
-                    let now = s.control.param_value(*owner, *param).ok_or("the parameter's value is not known")?;
+                    // A guarded state load forgets the owner's known values: read the one needed from the plugin.
+                    let now = s
+                        .control
+                        .param_value(*owner, *param)
+                        .or_else(|| owner_key(s, *owner).and_then(|key| s.plugins.param_value(key, *param)))
+                        .ok_or("the parameter's value is not known")?;
                     Taken::Param(*owner, *param, now).then_set(s, *v)
                 }
                 // A plugin's state: its other side is the state it replaces, which the app fills in as it puts this in.

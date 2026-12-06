@@ -303,6 +303,7 @@ impl Plugins {
             h.seen = look.unwrap_or(h.seen);
             // A crash stopped it (spec: plugins/plugin-formats.md, "Crash containment"): said once, window closed.
             if let (Some(code), false) = (p.stopped(), h.stop_told) {
+                crate::panic_log::record(crate::panic_log::Event::PluginCrash);
                 h.stop_told = true;
                 stopped = Some(stopped_message(&p.desc().name, code, row >= FX_KEY));
             }

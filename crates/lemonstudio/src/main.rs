@@ -1826,13 +1826,16 @@ pub fn run() {
         std::process::exit(window_check::run(&args[1..]));
     }
     app::move_old_settings();
-    // From here on a panic is kept in the user folder's Logs (`panic_log`).
+    // Migrate before diagnostics create the user folder. Helper processes above do not rotate the main log.
     panic_log::install();
     // The mixing threads every engine renders on, from here on (spec: audio/multicore.md).
     mix_threads::start(&os_app::settings_file::store());
     // A render without a window (FILE > Export audio from the command line, `render`).
     if args.first().map(String::as_str) == Some("--render") {
-        std::process::exit(render::cli(&args[1..]));
+        panic_log::record(panic_log::Event::RenderStart);
+        let code = render::cli(&args[1..]);
+        panic_log::record(if code == 0 { panic_log::Event::RenderDone } else { panic_log::Event::RenderFailed });
+        std::process::exit(code);
     }
     if args.iter().any(|a| a == "--screenshot") {
         screenshot(&args);
@@ -1845,7 +1848,7 @@ pub fn run() {
     });
     let level = control.level.unwrap_or(control::Level::Edit);
     if let Some(at) = &control.serve {
-        control::server::serve_headless(at, level, control.token.clone(), args.first().map(std::path::PathBuf::from), control.midi);
+        control::server::serve_headless(at, level, control.token.clone(), args.first().map(std::path::PathBuf::from), control.midi, control.write_root.clone());
     }
     // Run from source: Lemon Studio's own plugins are rebuilt and installed before the plugin scan looks for them.
     plugin_rebuild::run();
@@ -1895,6 +1898,12 @@ pub fn run() {
         app.startup_form();
     }
     if let Some(at) = &control.control {
+        if let Some(root) = control.write_root.clone() {
+            if app.set_control_write_root(root).is_err() {
+                eprintln!("Lemon Studio: CONTROL_WRITE_ROOT_INVALID");
+                std::process::exit(2);
+            }
+        }
         app.state.message = Some(match control::server::start(at, level, wake_ui) {
             Ok(mut server) => {
                 if control.token.is_some() {

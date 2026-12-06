@@ -13,6 +13,16 @@ use super::Level;
 use crate::control::server::*;
 
 impl crate::app::App {
+    /// Trusted startup capability. Normal control clients still need the existing Save confirmation.
+    pub fn set_control_write_root(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err("CONTROL_WRITE_ROOT_INVALID".into());
+        }
+        let root = path.canonicalize().map_err(|_| "CONTROL_WRITE_ROOT_INVALID".to_string())?;
+        self.state.session.control.write_root = Some(root);
+        Ok(())
+    }
+
     /// Answers `server`'s clients from now on.
     pub fn listen(&mut self, server: Server) {
         self.state.session.rpc_server = Some(server);
