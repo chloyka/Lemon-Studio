@@ -15,7 +15,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
-# The header every source file in the repository starts with (also used by tools/logo/gen.py; see tools/watermark).
+# The header every source file in the repository starts with (also used by tools/logo/gen.py).
 HEADER = [
     "// Copyright (C) 2026 ItsAlphaNeon",
     "// SPDX-License-Identifier: GPL-3.0-or-later",
@@ -24,7 +24,7 @@ HEADER = [
 ]
 
 # Its shared form, for a file that holds others' work: tabler.rs is Tabler's icon outlines (MIT), which keep their
-# authors' copyright and licence (tools/watermark, SHARED).
+# authors' copyright and licence.
 SHARED_HEADER = [
     "// Copyright (C) 2026 ItsAlphaNeon",
     "// SPDX-License-Identifier: GPL-3.0-or-later AND MIT",

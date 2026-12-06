@@ -64,8 +64,7 @@ cargo test --workspace
 
 Tests that need an audio device are marked `#[ignore]` and run with `cargo test -p os-session -p os-app -- --ignored`. Project-file
 corpus tests run when `OPENSTUDIO_FLP_CORPUS` points to a text file listing `.flp` paths; project files are never
-committed to this repository. The watermark test (`cargo test -p watermark`) checks that every source file opens with its
-header: a copyright line for each of its copyright holders, its SPDX licence identifier and the project's name.
+committed to this repository.
 
 Every test binary is compiled and linked on its own, so a crate keeps its integration tests in one:
 `tests/integration/main.rs` names each file there as a module (run one with `cargo test -p os-engine --test integration
