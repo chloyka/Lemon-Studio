@@ -286,19 +286,6 @@ call("apply", commands=[
 ])
 ```
 
-## Not yet
-
-- Most changes reach a playing song by building its engine again, as edits in the interface do. Volume, pan and
-  pitch, a channel's or mixer track's switch, a track's effects switch, a slot's switch and mix, and send levels reach
-  it in place; parameter changes go straight to the plugin.
-- Ids are not saved in project files (`.flp`, or `.lemon`, an FLP with Lemon Studio's own state), so an opened
-  project gets new ones.
-- Some plugin states the interface stores are written outside commands: a container's members', FL Studio's native
-  plugins' and 3x Osc's sample. `set_plugin_state` replaces a running plugin's whole state.
-- Commands for channel envelopes, loading a preset by name and sample tags.
-- Rendering through the control plane, and pushing events to clients (they poll `events`). A parameter changed in a
-  plugin's window is an undo step but not an `edit` event.
-
 ## Native plugin control
 
 These methods operate on any hosted plugin that exposes parameters or state through its format. They do not
@@ -357,3 +344,16 @@ Unix core dumps. The safe report contains no raw exception text, stack memory, p
 SIGKILL, power loss and operating-system failures can prevent a report; system crash reporters are outside this
 boundary. Older installations' pre-existing raw logs/caches are not deleted or sanitized by this change and must
 not be included in a diagnostic export. There is no automatic upload.
+
+## Not yet
+
+- Most changes reach a playing song by building its engine again, as edits in the interface do. Volume, pan and
+  pitch, a channel's or mixer track's switch, a track's effects switch, a slot's switch and mix, and send levels reach
+  it in place; parameter changes go straight to the plugin.
+- Ids are not saved in project files (`.flp`, or `.lemon`, an FLP with Lemon Studio's own state), so an opened
+  project gets new ones.
+- Some plugin states the interface stores are written outside commands: a container's members', FL Studio's native
+  plugins' and 3x Osc's sample. `set_plugin_state` replaces a running plugin's whole state.
+- Commands for channel envelopes, loading a preset by name and sample tags.
+- Rendering through the control plane, and pushing events to clients (they poll `events`). A parameter changed in a
+  plugin's window is an undo step but not an `edit` event.
