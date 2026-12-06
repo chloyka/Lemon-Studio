@@ -1562,6 +1562,7 @@ pub struct App {
     pub osc3_look: Option<std::time::Instant>,
     /// The running export opens the file manager on its first file when done (Open the folder when done).
     export_reveal: bool,
+    pub(crate) control_workflow: crate::control::workflow_ui::Workflow,
     /// The running export is PATTERNS > Quick render as audio clip / Render and replace's (spec: ui/pattern-render.md):
     /// what to do with its file.
     pub pattern_render: Option<crate::pattern_render::Pending>,
@@ -1800,6 +1801,7 @@ impl App {
             scan_queued: None,
             osc3_look: None,
             export_reveal: false,
+            control_workflow: Default::default(),
             pattern_render: None,
             playlist_render: None,
             device_opens: 0,
@@ -1989,6 +1991,7 @@ impl App {
             crate::export::Polled::Idle => {}
             crate::export::Polled::Running => self.damage_rect(crate::loading_ui::panel_rect(self.state.screen).outset(4.0)),
             crate::export::Polled::Done(name, r) => {
+                let r = self.workflow_export_finished(r);
                 if let Some(p) = self.state.session.pattern_render.take() {
                     return self.pattern_render_done(p, r);
                 }
@@ -2036,7 +2039,7 @@ impl App {
 
     /// The interface's part of a save (`project_io::write_in`) or, with `copy`, of a copy (`project_io::copy_in`): what
     /// it stores into the project and the file (the playlist's view, its own state, the time spent, the data folder).
-    fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
+    pub(crate) fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
         let kept = copy.then(|| crate::project_io::Kept::of(&self.state.session));
         // A file saved over is kept as an "overwritten on" backup (spec: ui/settings-choices.md "Backup files").
         crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(&self.state.session, Some(target)));

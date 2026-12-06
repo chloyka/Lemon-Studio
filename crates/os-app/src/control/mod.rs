@@ -10,6 +10,7 @@ pub mod server_ui;
 pub mod rpc_ui;
 pub mod host_ui;
 pub mod query_ui;
+pub mod workflow_ui;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
