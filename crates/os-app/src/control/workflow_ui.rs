@@ -139,7 +139,10 @@ struct Operation {
 }
 impl Operation {
     fn value(&self) -> Value {
-        let mut v = json!({"operation":self.id,"request_id":self.request.request_id,"status":self.status,"progress":self.progress});
+        let mut v = json!({
+            "operation":self.id,"request_id":self.request.request_id,
+            "status":self.status,"progress":self.progress
+        });
         if self.cancel_requested {
             v["cancel_requested"] = json!(true);
         }
@@ -161,6 +164,7 @@ impl Operation {
 #[derive(Default)]
 pub(crate) struct Workflow {
     operations: VecDeque<Operation>,
+    active: Option<u64>,
 }
 
 impl Workflow {
@@ -233,7 +237,8 @@ impl App {
             "workflow_capabilities" => {
                 let _: Empty = parse(p)?;
                 Ok(json!({"live_export":true,"export_cancel":true,"plugin_editor":cfg!(plugin_windows),
-                    "scoped_writes":self.state.session.control.write_root.is_some(),"save_project":true,
+                    "scoped_writes":self.state.session.control.write_root.is_some(),
+                    "save_project":self.state.session.control.write_root.is_some(),
                     "rate_semantics":"output_resample","operation_history":HISTORY,"operation_scope":"process",
                     "export_stopped_only":true,"save_stopped_only":true,
                     "estimated_render_bytes_limit":RENDER_BYTES_LIMIT}))
@@ -255,7 +260,7 @@ impl App {
                         q.operation == Some(o.id) || q.request_id.as_deref() == Some(o.request.request_id.as_str())
                     })
                     .ok_or_else(|| fail("EXPORT_NOT_FOUND"))?;
-                if op.status == "running" {
+                if op.status == "running" && self.control_workflow.active == Some(op.id) {
                     op.progress = self.state.session.export.as_ref().map_or(op.progress, |(_, p)| *p);
                 }
                 Ok(op.value())
@@ -269,7 +274,7 @@ impl App {
                     .iter_mut()
                     .find(|o| o.id == q.operation)
                     .ok_or_else(|| fail("EXPORT_NOT_FOUND"))?;
-                if op.status == "running" {
+                if op.status == "running" && self.control_workflow.active == Some(op.id) {
                     op.cancel_requested = true;
                     self.state.session.transport.cancel_export();
                 }
@@ -337,8 +342,9 @@ impl App {
             0
         };
         let buffers = captured.checked_add(1).ok_or_else(|| fail("EXPORT_SIZE_LIMIT"))?;
+        let output_rate = request.rate.unwrap_or(device_rate);
         for work in [ticks, u64::from(request.range.map_or(end, |[_, end]| end))] {
-            let bytes = estimated_render_bytes(
+            let mut bytes = estimated_render_bytes(
                 work,
                 project.tick_tempo(self.state.tempo()),
                 project.ppq,
@@ -347,6 +353,20 @@ impl App {
                 request.tail != "cut",
             )
             .ok_or_else(|| fail("EXPORT_SIZE_LIMIT"))?;
+            if output_rate != device_rate {
+                // Encoding retains the resampled master while resampling one stem at a time.
+                let outputs = if request.split { 2 } else { 1 };
+                let extra = estimated_render_bytes(
+                    work,
+                    project.tick_tempo(self.state.tempo()),
+                    project.ppq,
+                    output_rate,
+                    outputs,
+                    request.tail != "cut",
+                )
+                .ok_or_else(|| fail("EXPORT_SIZE_LIMIT"))?;
+                bytes = bytes.checked_add(extra).ok_or_else(|| fail("EXPORT_SIZE_LIMIT"))?;
+            }
             if bytes > RENDER_BYTES_LIMIT {
                 return Err(fail("EXPORT_SIZE_LIMIT"));
             }
@@ -415,6 +435,7 @@ impl App {
         });
         crate::panic_log::record(crate::panic_log::Event::RenderStart);
         self.start_export(job, song);
+        self.control_workflow.active = Some(id);
         Ok(self.control_workflow.operations.back().expect("just inserted").value())
     }
 
@@ -423,7 +444,10 @@ impl App {
         &mut self,
         result: Result<(f64, Vec<PathBuf>), String>,
     ) -> Result<(f64, Vec<PathBuf>), String> {
-        let Some(op) = self.control_workflow.operations.iter_mut().find(|o| o.status == "running") else {
+        let Some(id) = self.control_workflow.active.take() else {
+            return result;
+        };
+        let Some(op) = self.control_workflow.operations.iter_mut().find(|o| o.id == id) else {
             return result;
         };
         match result {
@@ -465,23 +489,20 @@ impl App {
         if self.workflow_busy() || self.state.session.transport.state() != crate::transport::State::Stopped {
             return Err(fail("CONTROL_BUSY"));
         }
-        let root = self.state.session.control.write_root.clone();
-        let path = resolve_write(&q.path, root.as_deref(), q.overwrite).map_err(fail)?;
-        let staging = stage(path.parent().ok_or_else(invalid)?)?;
+        let root = self.state.session.control.write_root.clone().ok_or_else(|| fail("WRITE_ROOT_REQUIRED"))?;
+        let path = resolve_write(&q.path, Some(&root), q.overwrite).map_err(fail)?;
+        let parent = path.parent().ok_or_else(invalid)?;
+        let backup = crate::data_folder::backup_folder(&self.state.session, Some(&path));
+        let staging = stage(parent)?;
         let temp = staging.join(path.file_name().ok_or_else(invalid)?);
         let kept = crate::project_io::Kept::of(&self.state.session);
         let (written, _) = self.write_with(&temp, &mut |_| {}, false);
+        if written.is_ok() && q.overwrite {
+            // Use the destination, not the unpublished staging path, just as a GUI overwrite does.
+            crate::backup::keep_overwritten(&path, backup);
+        }
         let mut files = Vec::new();
-        let done = written.is_ok()
-            && publish(
-                &staging,
-                path.parent().expect("validated"),
-                root.as_deref().expect("validated"),
-                q.overwrite,
-                &[temp],
-                &mut files,
-            )
-            .is_ok();
+        let done = written.is_ok() && publish(&staging, parent, &root, q.overwrite, &[temp], &mut files).is_ok();
         let _ = std::fs::remove_dir_all(&staging);
         if !done {
             kept.put(&mut self.state.session);
@@ -506,7 +527,7 @@ impl App {
         }
         #[cfg(not(plugin_windows))]
         {
-            let _ = key;
+            let _ = (key, q.open);
             Err(fail("PLUGIN_EDITOR_UNAVAILABLE"))
         }
         #[cfg(plugin_windows)]
@@ -542,7 +563,8 @@ fn estimated_render_bytes(ticks: u64, tempo: f64, ppq: u16, rate: u32, buffers: 
     if !frames.is_finite() || frames >= u64::MAX as f64 {
         return None;
     }
-    let frames = (frames as u64).checked_add(u64::from(rate).checked_mul(if tail { 30 } else { 0 })?)?;
+    let tail = if tail { crate::transport::EXPORT_TAIL_MAX_SECS } else { 0 };
+    let frames = (frames as u64).checked_add(u64::from(rate).checked_mul(tail)?)?;
     frames.checked_mul(8)?.checked_mul(buffers)
 }
 
@@ -649,6 +671,18 @@ mod tests {
             "pattern":a.state.session.project.patterns[0].id.0,"range":[0,24],"tail":"cut"})
     }
 
+    fn finish(a: &mut App, request_id: &str) -> Value {
+        let start = std::time::Instant::now();
+        loop {
+            let status = call(a, "export_status", json!({"request_id":request_id}));
+            if status["status"] != "running" {
+                return status;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn operation_handles_do_not_restart_at_one() {
         let ids = (0..128).map(|_| Workflow::default().new_id()).collect::<std::collections::HashSet<_>>();
@@ -668,6 +702,11 @@ mod tests {
         pending.token = Some("not-authenticated".into());
         assert_eq!(code(a.rpc(&mut pending, "workflow_capabilities", &json!({}))), "CONTROL_NOT_ALLOWED");
         assert_eq!(code(a.rpc(&mut client(), "export_start", &q)), "WRITE_ROOT_REQUIRED");
+        assert_eq!(call(&mut a, "workflow_capabilities", json!({}))["save_project"], false);
+        assert_eq!(
+            code(a.rpc(&mut client(), "save_project", &json!({"path":d.join("unscoped.lemon")}))),
+            "WRITE_ROOT_REQUIRED"
+        );
         a.set_control_write_root(d.clone()).unwrap();
         for field in ["range", "rate", "depth", "split", "unexpected"] {
             let mut bad = q.clone();
@@ -697,6 +736,11 @@ mod tests {
         assert_eq!(code(a.rpc(&mut client(), "export_start", &q)), "EXPORT_SIZE_LIMIT");
         q["range"] = json!([u32::MAX - 24, u32::MAX]);
         assert_eq!(code(a.rpc(&mut client(), "export_start", &q)), "EXPORT_SIZE_LIMIT");
+        a.state.set_tempo(120.0);
+        a.state.session.project.get_mut().ppq = 96;
+        q["range"] = json!([0, 60000]);
+        q["rate"] = json!(192000);
+        assert_eq!(code(a.rpc(&mut client(), "export_start", &q)), "EXPORT_SIZE_LIMIT");
         assert_eq!(a.state.pattern(), selected);
         assert!(a.state.session.export.is_none());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
@@ -720,6 +764,16 @@ mod tests {
             } else {
                 assert!(result.is_none());
             }
+            assert_eq!(a.state.session.transport.state(), crate::transport::State::Stopped);
+        }
+        for (method, params) in [
+            ("play", json!({"patern":1})),
+            ("select", json!({"mode":"song"})),
+            ("transport", json!({"channel":1})),
+            ("pause", json!({"from":4})),
+            ("stop", json!({"pattern":1})),
+        ] {
+            assert_eq!(code(a.rpc(&mut client(), method, &params)), "INVALID_TRANSPORT_PARAMETER");
             assert_eq!(a.state.session.transport.state(), crate::transport::State::Stopped);
         }
     }
@@ -801,6 +855,76 @@ mod tests {
     }
 
     #[test]
+    fn scoped_overwrite_keeps_backup_and_relative_project_references() {
+        let mut a = app();
+        let d = dir();
+        // Test builds keep data-folder backups only under the uncanonicalized temp dir, so on macOS (where it is a
+        // symlink) the backup goes to this thread's global backup folder instead. Either place proves the keep.
+        let global = d.join("global-backup");
+        crate::backup::TEST_DIR.with(|t| *t.borrow_mut() = Some(global.clone()));
+        a.set_control_write_root(d.clone()).unwrap();
+        let path = d.join("saved.lemon");
+        a.state.session.path = Some(path.clone());
+        a.state.session.project.get_mut().data_folder =
+            Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        a.state.session.project.get_mut().channels[0].sample_path = Some("Samples/test.wav".into());
+        call(&mut a, "save_project", json!({"path":path}));
+        let original = std::fs::read(&path).unwrap();
+        a.state.set_tempo(99.0);
+        call(&mut a, "save_project", json!({"path":path,"overwrite":true}));
+        let backups = [d.join("Backup"), global]
+            .iter()
+            .filter_map(|b| std::fs::read_dir(b).ok())
+            .flatten()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        crate::backup::TEST_DIR.with(|t| *t.borrow_mut() = None);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), original);
+        let (_, saved, _) = crate::project_io::read(&path).unwrap();
+        assert_eq!(crate::data_folder::resolve(&saved, Some(&path)), Some(d.clone()));
+        assert_eq!(saved.channels[0].sample_path.as_deref(), Some("Samples/test.wav"));
+        assert!(!saved.data_folder.unwrap().folder.contains(".lemon-control-"));
+        assert_ne!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn member_owners_do_not_block_workflows() {
+        let mut a = app();
+        let builtin = crate::plugins::builtin().remove(0);
+        let plugin = builtin.lib.create(&builtin.desc.id).unwrap();
+        let channel = a.state.session.project.channels[0].id.0;
+        let owner = super::super::command::member_owner(channel, 1).unwrap();
+        let key = crate::plugins::MEMBER_KEY;
+        a.state.session.plugin_members.insert(key, (0, crate::container::CHANNEL, 1));
+        let mut hosted = crate::plugins::Hosted::new(plugin);
+        hosted.owner = os_model::Id(owner);
+        a.state.session.plugins.hosted.insert(key, hosted);
+        assert_eq!(super::super::command::owner_key(&a.state.session, owner), Some(key));
+        assert!(!a.workflow_busy());
+    }
+
+    #[test]
+    fn overwrite_exports_publish_the_primary_file_with_and_without_split() {
+        for split in [false, true] {
+            let mut a = app();
+            let d = dir();
+            a.set_control_write_root(d.clone()).unwrap();
+            std::fs::write(d.join("mix.wav"), b"previous render").unwrap();
+            let mut q = request(&a, &d);
+            q["overwrite"] = json!(true);
+            q["split"] = json!(split);
+            call(&mut a, "export_start", q);
+            let status = finish(&mut a, "test-export");
+            assert_eq!(status["status"], "completed");
+            assert!(status["files"].as_array().unwrap().contains(&json!(d.join("mix.wav"))));
+            assert_eq!(&std::fs::read(d.join("mix.wav")).unwrap()[..4], b"RIFF");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
     fn live_export_is_reconciled_without_a_second_render() {
         let mut a = app();
         let d = dir();
@@ -812,15 +936,7 @@ mod tests {
         let mut conflict = q.clone();
         conflict["hq"] = json!(false);
         assert_eq!(code(a.rpc(&mut client(), "export_start", &conflict)), "REQUEST_ID_CONFLICT");
-        let start = std::time::Instant::now();
-        let finished = loop {
-            let status = call(&mut a, "export_status", json!({"request_id":"test-export"}));
-            if status["status"] != "running" {
-                break status;
-            }
-            assert!(start.elapsed() < std::time::Duration::from_secs(15));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        let finished = finish(&mut a, "test-export");
         assert_eq!(finished["status"], "completed");
         assert_eq!(finished["progress"], 1.0);
         assert_eq!(&std::fs::read(d.join("mix.wav")).unwrap()[..4], b"RIFF");
@@ -869,6 +985,7 @@ mod tests {
             destination: d.clone(),
             root: d.clone(),
         });
+        a.control_workflow.active = Some(1);
         assert!(a.workflow_export_finished(Ok((1.0, vec![source]))).is_ok());
         let result = call(&mut a, "export_status", json!({"operation":1}));
         assert_eq!(result["status"], "completed");
@@ -897,6 +1014,10 @@ mod tests {
             destination: d.clone(),
             root: d.clone(),
         });
+        // A normal GUI completion is not claimed merely because an old record says "running".
+        assert!(a.workflow_export_finished(Ok((1.0, Vec::new()))).is_ok());
+        assert_eq!(a.control_workflow.operations[0].status, "running");
+        a.control_workflow.active = Some(1);
         assert_eq!(call(&mut a, "export_cancel", json!({"operation":1}))["status"], "running");
         assert!(a.workflow_export_finished(Err("EXPORT_CANCELLED".into())).is_err());
         assert_eq!(call(&mut a, "export_status", json!({"operation":1}))["status"], "cancelled");

@@ -567,7 +567,7 @@ impl Starts {
 }
 
 /// An export renders at most this long past the song's end (instruments that never report silence).
-const EXPORT_TAIL_MAX_SECS: u64 = 30;
+pub const EXPORT_TAIL_MAX_SECS: u64 = 30;
 
 /// Hosted instruments by rack row, and hosted mixer effects by (track, slot).
 #[derive(Default)]
@@ -1668,7 +1668,9 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     let mut audio: Vec<f32> = Vec::with_capacity(2 * (len as usize + rate as usize));
     let mut aborted = false;
     loop {
-        if shared.export_cancel.load(Ordering::Acquire) { return Err("EXPORT_CANCELLED".into()); }
+        if shared.export_cancel.load(Ordering::Acquire) {
+            return Err("EXPORT_CANCELLED".into());
+        }
         let done = e.render_ticks(32, &mut audio);
         let frames = audio.len() as u64 / 2;
         shared.export_permille.store((frames * 1000 / len).min(999) as u32, Ordering::Relaxed);
@@ -1682,7 +1684,9 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     }
     let tracks = e.take_track_audio();
     drop(e);
-    if shared.export_cancel.load(Ordering::Acquire) { return Err("EXPORT_CANCELLED".into()); }
+    if shared.export_cancel.load(Ordering::Acquire) {
+        return Err("EXPORT_CANCELLED".into());
+    }
     if aborted {
         // What was rendered, cut there (spec: audio/export.md §1d).
         let frames = audio.len() as u64 / 2;
@@ -3604,7 +3608,10 @@ mod tests {
 
     #[test]
     fn export_cancellation_stops_the_worker_before_file_writes() {
-        struct Waiting { entered: Arc<AtomicBool>, release: Arc<AtomicBool> }
+        struct Waiting {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
         impl os_engine::HostedEffect for Waiting {
             fn process_fx(&mut self, _rate: u32, _left: &mut [f32], _right: &mut [f32]) {
                 if !self.entered.swap(true, Ordering::AcqRel) {
@@ -3619,7 +3626,11 @@ mod tests {
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let t = Transport::new(None);
-        t.set_effects(vec![(0, 0, Arc::new(Mutex::new(Waiting { entered: entered.clone(), release: release.clone() })) as SharedEffect)]);
+        t.set_effects(vec![(
+            0,
+            0,
+            Arc::new(Mutex::new(Waiting { entered: entered.clone(), release: release.clone() })) as SharedEffect,
+        )]);
         let path = std::env::temp_dir().join(format!("lemon-cancel-test-{}.wav", std::process::id()));
         t.export(&project, PlayMode::Pattern(1), 48000, crate::export::Job::wav(&path));
         let start = Instant::now();
@@ -3631,7 +3642,10 @@ mod tests {
         release.store(true, Ordering::Release);
         loop {
             match t.export_status() {
-                Export::Done(r) => { assert_eq!(r, Err("EXPORT_CANCELLED".into())); break; }
+                Export::Done(r) => {
+                    assert_eq!(r, Err("EXPORT_CANCELLED".into()));
+                    break;
+                }
                 _ => {
                     assert!(start.elapsed() < Duration::from_secs(15));
                     std::thread::sleep(Duration::from_millis(5));

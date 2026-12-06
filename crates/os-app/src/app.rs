@@ -2039,7 +2039,12 @@ impl App {
 
     /// The interface's part of a save (`project_io::write_in`) or, with `copy`, of a copy (`project_io::copy_in`): what
     /// it stores into the project and the file (the playlist's view, its own state, the time spent, the data folder).
-    pub(crate) fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
+    pub(crate) fn write_with(
+        &mut self,
+        target: &std::path::Path,
+        edit: &mut dyn FnMut(&mut os_model::Project),
+        copy: bool,
+    ) -> (Result<u64, String>, String) {
         let kept = copy.then(|| crate::project_io::Kept::of(&self.state.session));
         // A file saved over is kept as an "overwritten on" backup (spec: ui/settings-choices.md "Backup files").
         crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(&self.state.session, Some(target)));

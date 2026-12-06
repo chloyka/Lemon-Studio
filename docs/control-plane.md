@@ -286,6 +286,58 @@ call("apply", commands=[
 ])
 ```
 
+## Live window workflows
+
+These methods require the windowed host; the standalone session server does not provide them. Read
+`workflow_capabilities` before use. The reply distinguishes support for plugin editors, availability of scoped writes
+and direct save, output-rate semantics, and process-local operation history. Configure `--control-write-root` at startup
+to allow writes. A request cannot grant itself file authority. Direct save and export require stopped playback, settled
+plugin ownership, and no pending host edits, project load or other export.
+
+| Method | Level | Parameters and result |
+|---|---|---|
+| `workflow_capabilities` | read | No parameters; supported operations, write scope, render budget and history limit |
+| `export_start` | edit | `request_id`, absolute `.wav` `path`, `mode`; returns an operation record |
+| `export_status` | read | Exactly one of `operation` or `request_id`; current operation record |
+| `export_cancel` | edit | `operation`; requests cancellation and returns its current record |
+| `save_project` | edit | Absolute `.lemon` or `.flp` `path`, optional `overwrite`; saves without a dialog |
+| `plugin_editor` | edit | `owner`, `open`; opens or closes that channel, effect slot or container member's editor |
+| `transport` | read | No parameters; state, mode, pattern ID, tick, PPQ and tempo |
+| `play` | edit | Optional `mode` (`song`/`pattern`), `pattern` ID and `from` tick; returns transport state |
+| `pause`, `stop` | edit | No parameters; returns transport state |
+| `select` | edit | Optional `pattern` ID, `channel` ID and `piano_roll` boolean; returns selection |
+
+Transport and selection are GUI operations, not undo steps. Their mutations are refused during export. Unknown
+parameters are rejected. The transport adaptation builds on
+[calvinw's GPL-3.0-or-later implementation](https://github.com/calvinw/Lemon-Studio/commit/ad065b7b1014e7b2452ea1dd5a4bdcf14461c104).
+`state` also includes `start_values`, the project's initial control values. These appear in proposal change comparisons.
+
+`export_start.mode` is `song` or `pattern`; only pattern mode accepts and requires a `pattern` ID. Optional fields are
+`range: [start, end]` in ticks, `tail: cut|ring|wrap` (default `ring`), `depth: 24|"float32"` (default `float32`),
+`rate` (44100, 48000, 88200, 96000 or 192000), and booleans `split`, `split_master`, `insert_fx`, `master_fx`, `hq`,
+`overwrite`. The defaults are false for split/overwrite and true for the others. Output rate resamples encoded audio;
+plugins continue processing at the device rate. A conservative 512 MiB estimate includes render buffers, seek work,
+ring-out and extra output resampling buffers. It is not a process-memory limit for plugins or encoders.
+
+With `tail: cut`, the range is strictly `[start, end)`. Existing ring/wrap rendering can include clips that start at or
+after `end` while rendering the tail. Use `cut` when no material outside the range should be included. A successful
+plugin state load does not prove its asynchronous sample loading has finished; validate a short render before a final
+export. The primary mix is always written; silent split stems may be omitted.
+
+The caller supplies a 1–64 character ASCII `request_id` (letters, digits, `_`, `-`). Identical IDs and payloads return
+the original operation, including after failure; a different payload conflicts. Reconcile a lost response by querying
+that ID, not by repeating a mutation. A deliberate new attempt needs a new ID. The host keeps 64 records for this
+process only. Handles are not durable across restart. Status is `running`, `completed`, `failed` or `cancelled`; failure
+uses a fixed `error_code`. Cancellation stays pending until the worker reports its outcome, and completed encoding can
+win a late cancellation. A publication failure can return `partial: true` and already-published `files`.
+
+Files are staged privately beside the destination. No-overwrite publication currently requires a filesystem with
+hard-link support; FAT/exFAT and some network volumes are unsupported. Overwrite is explicit. A project overwrite keeps
+the normal app backup of the final destination, using the user's backup-folder setting. The legacy `save` method still
+asks the user when a window is open. A split export replaces only the files it produces; old unmatched stems remain.
+A process crash can leave a `.lemon-control-*` staging directory. Inspect it before removing it; the app does not
+automatically delete recovered work. GUI export errors display the same fixed codes returned through this interface.
+
 ## Native plugin control
 
 These methods operate on any hosted plugin that exposes parameters or state through its format. They do not
@@ -356,5 +408,5 @@ export. There is no automatic upload.
 - Some plugin states the interface stores are written outside commands: a container's members', FL Studio's native
   plugins' and 3x Osc's sample. `set_plugin_state` replaces a running plugin's whole state.
 - Commands for channel envelopes, loading a preset by name and sample tags.
-- Rendering through the control plane, and pushing events to clients (they poll `events`). A parameter changed in a
+- Headless control-plane rendering and pushing events to clients (they poll `events`). A parameter changed in a
   plugin's window is an undo step but not an `edit` event.

@@ -228,7 +228,9 @@ mod tests {
     fn start_values_use_command_units_and_preserve_unsupported_targets() {
         let settings = crate::settings_file::SettingsStore::memory();
         let mut session = crate::session::Session::new(
-            crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings,
+            crate::projects::default_project(&settings),
+            crate::transport::Transport::new(None),
+            settings,
         );
         assert_eq!(project_in(&session, 0)["start_values"], json!([]));
         let volume = target::mixer(1, target::MIXER_VOLUME);
@@ -241,11 +243,14 @@ mod tests {
         ];
         session.project.get_mut().init_controls = records.clone();
         let state = project_in(&session, 0);
-        assert_eq!(state["start_values"], json!([
-            {"target": volume, "value": 0.73},
-            {"target": pan, "value": 0.25},
-            {"target": unsupported, "value": null},
-        ]));
+        assert_eq!(
+            state["start_values"],
+            json!([
+                {"target": volume, "value": 0.73},
+                {"target": pan, "value": 0.25},
+                {"target": unsupported, "value": null},
+            ])
+        );
         assert_eq!(session.project.init_controls, records, "inspection does not apply or remove initialization");
     }
 }
