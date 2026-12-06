@@ -23,7 +23,8 @@ impl App {
                     let id = req.get("id")?;
                     if !matches!(id, Value::Null | Value::String(_) | Value::Number(_)) {
                         crate::panic_log::record(crate::panic_log::Event::ControlFailed);
-                        return Some(json!({"jsonrpc":"2.0", "id":Value::Null, "error":{"code":-32600,"message":"INVALID_WORKFLOW_REQUEST"}}).to_string());
+                        let error = json!({"code":-32600,"message":"INVALID_WORKFLOW_REQUEST"});
+                        return Some(json!({"jsonrpc":"2.0", "id":Value::Null, "error":error}).to_string());
                     }
                     let result = self.client_workflow(c, m, req.get("params").unwrap_or(&Value::Null));
                     return Some(
@@ -44,7 +45,8 @@ impl App {
                     let id = req.get("id")?;
                     if !matches!(id, Value::Null | Value::String(_) | Value::Number(_)) {
                         crate::panic_log::record(crate::panic_log::Event::ControlFailed);
-                        return Some(json!({"jsonrpc":"2.0", "id":Value::Null, "error":{"code":-32600,"message":"INVALID_TRANSPORT_REQUEST"}}).to_string());
+                        let error = json!({"code":-32600,"message":"INVALID_TRANSPORT_REQUEST"});
+                        return Some(json!({"jsonrpc":"2.0", "id":Value::Null, "error":error}).to_string());
                     }
                     let result = self.client_transport(c, m, req.get("params").unwrap_or(&Value::Null));
                     return Some(
@@ -134,6 +136,9 @@ impl App {
         if !p.is_object() && !p.is_null() {
             return Err(bad());
         }
+        if c.token.is_some() || (m != "transport" && c.level < Level::Edit) {
+            return Err(Fail(-32001, "CONTROL_NOT_ALLOWED".into()));
+        }
         let allowed: &[&str] = match m {
             "select" => &["pattern", "channel", "piano_roll"],
             "play" => &["mode", "pattern", "from"],
@@ -141,9 +146,6 @@ impl App {
         };
         if p.as_object().is_some_and(|p| p.keys().any(|key| !allowed.contains(&key.as_str()))) {
             return Err(bad());
-        }
-        if c.token.is_some() || (m != "transport" && c.level < Level::Edit) {
-            return Err(Fail(-32001, "CONTROL_NOT_ALLOWED".into()));
         }
         if m == "transport" {
             return Ok(self.transport_json());
@@ -213,9 +215,12 @@ impl App {
                     crate::piano::center_keys(&mut self.state, 700.0);
                 }
                 self.invalidate();
-                return Ok(
-                    json!({"pattern":self.state.session.project.pattern(self.state.pattern()).map(|q|q.id.0), "channel":self.state.session.project.channels.get(self.state.selected_channel).map(|q|q.id.0), "piano_roll":self.state.shown(Win::PianoRoll)}),
-                );
+                let project = &self.state.session.project;
+                return Ok(json!({
+                    "pattern": project.pattern(self.state.pattern()).map(|q| q.id.0),
+                    "channel": project.channels.get(self.state.selected_channel).map(|q| q.id.0),
+                    "piano_roll": self.state.shown(Win::PianoRoll),
+                }));
             }
             "play" => {
                 let target_song = song.unwrap_or(self.state.song_mode());
@@ -263,6 +268,14 @@ impl App {
             T::Stopped if s.session.rec.waiting => "waiting",
             T::Stopped => "stopped",
         };
-        json!({"state":state, "mode":if s.song_mode(){"song"}else{"pattern"}, "pattern":s.session.project.pattern(s.pattern()).map(|p|p.id.0), "tick":if tp.playing(){tp.tick()}else{f64::from(if s.song_mode(){s.session.song_pos}else{s.session.pat_pos})}, "ppq":s.session.project.ppq, "bpm":s.tempo()})
+        let position = if s.song_mode() { s.session.song_pos } else { s.session.pat_pos };
+        json!({
+            "state": state,
+            "mode": if s.song_mode() { "song" } else { "pattern" },
+            "pattern": s.session.project.pattern(s.pattern()).map(|p| p.id.0),
+            "tick": if tp.playing() { tp.tick() } else { f64::from(position) },
+            "ppq": s.session.project.ppq,
+            "bpm": s.tempo(),
+        })
     }
 }

@@ -776,6 +776,10 @@ mod tests {
             assert_eq!(code(a.rpc(&mut client(), method, &params)), "INVALID_TRANSPORT_PARAMETER");
             assert_eq!(a.state.session.transport.state(), crate::transport::State::Stopped);
         }
+        // Permission comes before parameter checks, as for every other method.
+        let mut pending = client();
+        pending.token = Some("not-authenticated".into());
+        assert_eq!(code(a.rpc(&mut pending, "play", &json!({"patern":1}))), "CONTROL_NOT_ALLOWED");
     }
 
     #[test]
