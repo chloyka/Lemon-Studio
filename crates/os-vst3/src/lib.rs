@@ -1345,7 +1345,9 @@ impl NoteIds {
     }
 
     /// The VST 3 event of a queued note (spec §5). A note off carries its note on's id and channel, including when
-    /// several notes share a key. Tuning still addresses the latest note, even during its release tail.
+    /// several notes share a key. Tuning still addresses the latest note, even during its release tail. An unmatched
+    /// off uses the VST3 key-wide fallback (-1) on the last channel. Held identities survive reactivation/state loads
+    /// because the engine still owes their note ends; clearing them could make those ends release a newer voice.
     fn event(&mut self, n: Note) -> Option<Event> {
         let key = usize::from(n.key.min(127));
         let (type_, event) = match n.kind {
@@ -1359,7 +1361,7 @@ impl NoteIds {
                 (NOTE_ON_EVENT, EventData { note_on: on })
             }
             NoteKind::Off => {
-                let (id, ch) = match self.held.iter().position(|n| usize::from(n.0) == key) {
+                let (id, ch) = match self.held.iter().position(|h| usize::from(h.0) == key) {
                     Some(i) => { let (_, id, ch) = self.held.remove(i).unwrap(); (id, ch) }
                     None => (-1, self.chs[key]),
                 };

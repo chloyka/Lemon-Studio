@@ -789,6 +789,52 @@ mod separate {
         assert!(p.note_ids.held.is_empty());
     }
 
+    /// The engine closes one voice per choke; a cut group forwards one choke/off for each affected voice.
+    #[test]
+    fn chokes_release_overlaps_one_at_a_time_before_retrigger() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(0, 60, 0.8, 2);
+        p.start(1, 60, 0.8, 7);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        Instrument::choke(&mut p, 0, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(p.note_ids.held.len(), 1);
+        assert_eq!(p.note_ids.held[0], (60, 1, 7));
+        Instrument::choke(&mut p, 0, 60);
+        p.start(0, 60, 0.8, 4);
+        Instrument::note_off(&mut p, 10, 60);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert_eq!(&probe.notes.lock().unwrap()[2..], &[
+            (1, 0, 60, 2, 0), (1, 0, 60, 7, 1), (0, 0, 60, 4, 2), (1, 10, 60, 4, 2),
+        ]);
+        assert!(p.note_ids.held.is_empty());
+    }
+
+    #[test]
+    fn reactivation_and_state_load_preserve_the_engines_pending_note_ends() {
+        let probe = Arc::new(Probe::default());
+        probe.note_input.store(true, Ordering::Relaxed);
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        let (mut l, mut r) = ones(64);
+        p.start(0, 60, 0.8, 2);
+        Instrument::process(&mut p, 48000, &mut l, &mut r);
+        assert!(p.activate(44100));
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        p.start(0, 60, 0.8, 7);
+        Instrument::note_off(&mut p, 10, 60);
+        Instrument::note_off(&mut p, 20, 60);
+        Instrument::process(&mut p, 44100, &mut l, &mut r);
+        assert_eq!(*probe.notes.lock().unwrap(), [
+            (0, 0, 60, 2, 0), (0, 0, 60, 7, 1), (1, 10, 60, 2, 0), (1, 20, 60, 7, 1),
+        ]);
+        assert!(p.note_ids.held.is_empty());
+    }
+
     /// Context menus (spec §9): the plug-in's side of `IComponentHandler3` and `IContextMenu`, as the test plug-in's
     /// editor would call them.
     mod menus {
