@@ -118,7 +118,8 @@ impl Access {
     }
 
     fn available(&self, owner: u32) -> Result<(), Fail> {
-        if self.operations.iter().any(|o| o.owner == owner && o.remaining != 0) {
+        // A queued history replay holds the history cursor: report it as pending, not as a failed edit.
+        if self.replay_pending() || self.operations.iter().any(|o| o.owner == owner && o.remaining != 0) {
             return Err(fail("PLUGIN_OPERATION_PENDING"));
         }
         if self.operations.len() >= MAX_OPERATIONS && self.operations.iter().all(|o| o.remaining != 0) {

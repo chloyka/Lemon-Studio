@@ -142,12 +142,20 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
             let names = |v: &[crate::plugins::Available]| v.iter().map(|a| a.desc.name.clone()).collect::<Vec<_>>();
             Ok(json!({ "instruments": names(&ses.plugins.available), "effects": names(&ses.plugins.effects) }))
         }
-        "params" | "plugin_capabilities" | "plugin_params_set" | "plugin_state_save" | "plugin_state_load" | "plugin_operation_status" => {
+        "params"
+        | "plugin_capabilities"
+        | "plugin_params_set"
+        | "plugin_state_save"
+        | "plugin_state_load"
+        | "plugin_operation_status" => {
             use crate::panic_log::{record, Event};
             let write = matches!(m, "plugin_params_set" | "plugin_state_save" | "plugin_state_load");
             record(Event::ControlStart);
             if write {
-                if let Err(e) = need(c, Level::Edit) { record(Event::ControlFailed); return Err(e); }
+                if let Err(e) = need(c, Level::Edit) {
+                    record(Event::ControlFailed);
+                    return Err(e);
+                }
             }
             let result = match m {
                 "params" => super::plugin_access::params(ses, params),
@@ -155,16 +163,23 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
                 "plugin_params_set" => super::plugin_access::set_params(ses, &by, params),
                 "plugin_state_save" => super::plugin_access::save_state(ses, params),
                 "plugin_state_load" => super::plugin_access::load_state(ses, &by, params),
-                _ => params.get("operation").and_then(Value::as_str).ok_or_else(|| super::plugin_access::fail("PLUGIN_OPERATION_UNKNOWN")).and_then(|id| ses.control.plugin_access.status(id)),
+                _ => params
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| super::plugin_access::fail("PLUGIN_OPERATION_UNKNOWN"))
+                    .and_then(|id| ses.control.plugin_access.status(id)),
             };
-            record(if result.is_err() { Event::PluginControlFailed } else { match m {
+            record(match m {
+                _ if result.is_err() => Event::PluginControlFailed,
                 "plugin_state_save" => Event::PluginStateSave,
                 "plugin_state_load" => Event::PluginStateLoad,
                 _ => Event::PluginControlRead,
-            }});
-            if write && result.is_ok() { ses.touched.repaint = true; }
+            });
+            if write && result.is_ok() {
+                ses.touched.repaint = true;
+            }
             result
-        },
+        }
         "history" => {
             let h = &ses.history;
             let steps: Vec<Value> = h.entries(&ses.settings).into_iter().map(|(k, name)| json!({ "step": k, "name": name, "undone": h.undone(k) })).collect();
@@ -229,7 +244,8 @@ pub fn rpc_in(ses: &mut Session, c: &mut Client, m: &str, params: &Value, select
                 ses.control.event(&by, if m == "undo" { "undo" } else { "redo" }, n.clone(), Vec::new());
             }
             let mut result = json!({ "step": name });
-            if let Some(operation) = ses.control.plugin_access.latest_operation().filter(|id| Some(*id) != previous.as_deref()) {
+            let queued = ses.control.plugin_access.latest_operation().filter(|id| Some(*id) != previous.as_deref());
+            if let Some(operation) = queued {
                 result["operation"] = json!(operation);
                 result["status"] = json!("queued");
             }

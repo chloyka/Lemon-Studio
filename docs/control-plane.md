@@ -66,7 +66,7 @@ says that they were. Without a window (`--serve`) the client saves directly.
 | `state` | | The project: settings, `channels`, `mixer` (the tracks in use), `patterns`, `playlist`. Plugins are named as `plugins` lists them (a channel playing a project's Ogun as `Smith`) |
 | `notes` | `pattern` | That pattern's notes, with their ids |
 | `plugins` | | The `instruments` and `effects` that `add_channel` and `add_effect` take, by name |
-| `params` | `owner` | `owner`, `plugin` (its name) and `params`: the parameters of the plugin playing a channel or a mixer slot, each with `id`, `name`, `group`, `unit`, `value` (0..1), `text`, `min`, `max`, `default` (0..1), `steps`, `list`, `automatable`, `read_only`. See [Parameters](#parameters) |
+| `params` | `owner` | `owner`, `plugin` (its name) and `params`: the parameters of the plugin playing a channel or a mixer slot, each with `id`, `name`, `group`, `unit`, `value` (0..1), `text`, `min`, `max`, `default` (0..1), `steps`, `list`, `automatable`, `read_only`. Also `total`, `next_offset` and identity fields; paged and refused while playing, see [Native plugin control](#native-plugin-control). See [Parameters](#parameters) |
 | `history` | | The undo history (`steps`, each with its `step` number, `name` and `undone`) and `at`, where the project is in it |
 | `events` | `since` | What changed after event `since` (0: all kept), and `last`, the newest event's number |
 | `apply` | `commands` (or `command`), `name`, `gesture` | Each command's `results`, in order (see [Results](#results)). The list is one undo step named `name` (else the command's own name for one command, "Edit" for several), applied whole or not at all. With `gesture`, it joins that gesture's step and `name` is not used |
@@ -75,7 +75,7 @@ says that they were. Without a window (`--serve`) the client saves directly.
 | `propose` | `commands`, `name` | `proposal` (its number) and `changes` (what it would change). The project is not changed |
 | `proposals` | | The proposals waiting |
 | `accept`, `discard` | `proposal` | The commands' `results`; nothing |
-| `undo`, `redo` | | The `step` undone or redone (`null`: none) |
+| `undo`, `redo` | | The `step` undone or redone (`null`: none); with `operation` and `status: queued` when it queued native plugin work |
 | `save` | `path` (else the project's file) | `saved` or `asked`, with the path |
 | `midi_target` | `channel` (`null`: none) | Nothing. Without a window, the channel the MIDI inputs' notes play (with one, its selected channel decides) |
 
@@ -313,10 +313,10 @@ records are retained, with only the latest operation for each owner. Poll before
 and instance tokens expire on project replacement or restart. `applied` means host acceptance only, not sample
 readiness or audio verification. Some plugins load samples asynchronously after accepting their state.
 
-State reads accept existing absolute regular files, including outside the write root; that root limits writes,
-not reads. Symlinks, FIFOs and oversized states are refused. `.lemonstate` wraps a class UID, bounded state bytes
-(up to 16 MiB) and a corruption checksum. Saves use private 0600 temporary files on Unix; Windows relies on the
-user directory's ACLs. No-overwrite publication requires hard-link support on the destination filesystem.
+State reads accept existing absolute regular files, including outside the write root; that root limits writes, not
+reads. A state file that is itself a symlink, a FIFO or oversized is refused. `.lemonstate` wraps a class UID, bounded
+state bytes (up to 16 MiB) and a corruption checksum. Saves use private 0600 temporary files on Unix; Windows relies on
+the user directory's ACLs. No-overwrite publication requires hard-link support on the destination filesystem.
 
 Guarded edits become ordinary named history steps, but replaying them requires the same plugin class and stopped,
 idle access. Busy checks can therefore temporarily block Ctrl+Z at one of these steps. A queued replay blocks
@@ -339,11 +339,12 @@ files. The random per-process correlation ID and elapsed milliseconds contain no
 Unit tests and `test-util` builds do not write into the user's log directory. Functional projects and presets
 are never automatically attached to diagnostics.
 
-The application replaces earlier panic hooks instead of chaining payload-producing hooks and attempts to disable
-Unix core dumps. The safe report contains no raw exception text, stack memory, paths, device names or plugin data.
-SIGKILL, power loss and operating-system failures can prevent a report; system crash reporters are outside this
-boundary. Older installations' pre-existing raw logs/caches are not deleted or sanitized by this change and must
-not be included in a diagnostic export. There is no automatic upload.
+The main process replaces earlier panic hooks instead of chaining payload-producing hooks and attempts to disable Unix
+core dumps; helper processes started before that (plugin scans, checks) keep the system's defaults. The safe report
+contains no raw exception text, stack memory, paths, device names or plugin data. SIGKILL, power loss and
+operating-system failures can prevent a report; system crash reporters are outside this boundary. Older installations'
+pre-existing raw logs/caches are not deleted or sanitized by this change and must not be included in a diagnostic
+export. There is no automatic upload.
 
 ## Not yet
 

@@ -253,10 +253,17 @@ pub fn host_commands(ses: &mut crate::session::Session) {
                 super::plugin_access::stopped(ses).map_err(|_| "PLUGIN_BUSY_PLAYBACK")?;
                 let key = crate::control::command::owner_key(&*ses, owner).ok_or("PLUGIN_INSTANCE_MISMATCH")?;
                 let h = ses.plugins.hosted.get(&key).ok_or("PLUGIN_INSTANCE_MISMATCH")?;
-                if !guard.matches(&h.plugin) { return Err("PLUGIN_INSTANCE_MISMATCH"); }
-                if states[i].1.fill != 0 || states[i].1.state.is_empty() { return Err("STATE_NOT_READY"); }
+                if !guard.matches(&h.plugin) {
+                    return Err("PLUGIN_INSTANCE_MISMATCH");
+                }
+                if states[i].1.fill != 0 || states[i].1.state.is_empty() {
+                    return Err("STATE_NOT_READY");
+                }
                 let mut p = h.plugin.try_lock().map_err(|_| "PLUGIN_BUSY")?;
-                let before = super::plugin_access::restore_state(&mut *p, &states[i].1.state).map_err(|e| { rollback = e.before; e.code })?;
+                let before = super::plugin_access::restore_state(&mut *p, &states[i].1.state).map_err(|e| {
+                    rollback = e.before;
+                    e.code
+                })?;
                 Ok((key, before))
             })();
             match result {
@@ -267,7 +274,9 @@ pub fn host_commands(ses: &mut crate::session::Session) {
                             crate::history::cancel_plugin_state_replay(ses, step, fill, &states[i].1);
                         }
                     } else if code == "STATE_RESTORE_FAILED" {
-                        if let Some(before) = rollback { crate::history::fill_plugin_side(ses, fill, &before, None); }
+                        if let Some(before) = rollback {
+                            crate::history::fill_plugin_side(ses, fill, &before, None);
+                        }
                     } else if let Some(step) = guard.history_step {
                         crate::history::reject_plugin_edit(ses, step, None);
                     }
@@ -277,7 +286,9 @@ pub fn host_commands(ses: &mut crate::session::Session) {
                     continue;
                 }
             }
-        } else { None };
+        } else {
+            None
+        };
         let (key, now) = match restored {
             Some(v) => v,
             None => {

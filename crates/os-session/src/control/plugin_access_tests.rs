@@ -356,6 +356,41 @@ fn complete_state_load_reports_completion_and_preserves_undo_redo() {
 }
 
 #[test]
+fn parameter_steps_before_a_state_load_stay_undoable() {
+    let (mut ses, owner, p, _) = session();
+    let cap = discover(&mut ses, owner);
+    let by = super::super::By::User;
+    let guards = json!({"owner":owner,"plugin_uid":cap["plugin_uid"],"instance":cap["instance"]});
+    let mut edit = guards.clone();
+    edit["changes"] = json!([{"id":1001,"value":0.75}]);
+    set_params(&mut ses, &by, &edit).unwrap();
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().values[&1001], 0.75);
+
+    let dir = std::env::temp_dir().join(format!("lemon-state-param-undo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preset.lemonstate");
+    super::super::state_file::write(&path, cap["plugin_uid"].as_str().unwrap(), b"after", false).unwrap();
+    let mut load = guards.clone();
+    load["path"] = json!(path);
+    load_state(&mut ses, &by, &load).unwrap();
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().state, b"after");
+
+    // Undo the state load, then the parameter edit before it: the owner's known values were forgotten by the load.
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().state, b"before");
+    assert!(crate::history::undo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().values[&1001], 0.25);
+    assert!(crate::history::redo_in(&mut ses).is_some());
+    super::super::host::host_commands(&mut ses);
+    assert_eq!(p.lock().unwrap().values[&1001], 0.75);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_state_replay_restores_history_and_allows_retry() {
     use super::super::rpc::{Asks, Client, rpc_in};
     let (mut ses, owner, p, _) = session();
